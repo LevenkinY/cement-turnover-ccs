@@ -20,6 +20,8 @@ import numpy as np
 import pandas as pd
 
 from src_v5 import config_v5 as _cfg_runtime
+from src_v5.fleet_inputs import CELL_MATCH, W5_BIOMASS_RASTER, biomass_raster, delivery_settings
+from src_v5.provenance import sha256
 from src_v5.config_v5 import (
     V5_DATA, AF_ACCESS_CORRECTED_CSV, AF_TECHNICAL_TSR_CEILING,
     AF_ACCESS_ALLOCATION_HEADROOM, DEMAND_SCENARIO,
@@ -192,7 +194,7 @@ def haversine_km(lat1, lon1, lat2, lon2):
     return 2 * R * np.arcsin(np.sqrt(a))
 
 
-def build_plant_storage_assignment(plants_df, storage_df, max_km=500.0, k_nearest=8):
+def build_plant_storage_assignment(plants_df, storage_df, max_km=500.0, k_nearest=8, *, extra_dsa=0, cfg=None):
     """
     Build a compact, type-preserving direct plant-to-storage whitelist.
 
@@ -219,6 +221,9 @@ def build_plant_storage_assignment(plants_df, storage_df, max_km=500.0, k_neares
     s_dsa = storage_df["dsa_capacity"].values
     s_eor = storage_df["eor_capacity"].values
 
+    if extra_dsa:
+        from src_v5.storage_graph import injectable_costs
+        cost = injectable_costs(storage_df, cfg)
     assignment = {}
     n_pairs = 0
     for k, pid in enumerate(plant_ids):
@@ -257,6 +262,14 @@ def build_plant_storage_assignment(plants_df, storage_df, max_km=500.0, k_neares
             pairs.append((int(s_idx[j]), float(d[j]), stype))
             if len(pairs) >= k_nearest:
                 break
+        if extra_dsa:
+            # Preserve the compact graph verbatim, then append injectable DSA routes.
+            # Stable ties are resolved by sink ID, including dual-type cells.
+            for j in cost(d, max_km, extra_dsa):
+                sid = int(s_idx[j])
+                if (sid, "dsa") not in seen:
+                    seen.add((sid, "dsa"))
+                    pairs.append((sid, float(d[j]), "dsa"))
         assignment[pid] = pairs
         n_pairs += len(pairs)
 
@@ -419,7 +432,7 @@ def load_corrected_af_access(path=None):
 
 
 def build_af_access_shares(plants_df, access_df):
-    """Within-province accessibility shares per channel (time-invariant).
+    """Original annual-roster accessibility shares per channel.
 
     share_x[i] = W_x[i] / sum_{j in p} W_x[j].  These are the weights that couple the
     plant-level cap to the province resource pool (option (b)); they are NOT absolute
@@ -440,6 +453,81 @@ def build_af_access_shares(plants_df, access_df):
                     value / total if total > 0 else 1.0 / max(len(sub), 1)
                 )
     return share_bio, share_wst
+
+
+def read_af_eoy_shares(path, plants, eligible_ids):
+    """Read precomputed fractions of each original provincial pool, without rescaling."""
+    roster = plants.set_index("plant_id")["province"]
+    flag = "year_end_production_candidate"
+    frame = pd.read_csv(path, dtype={flag: "boolean"}).set_index("plant_id")
+    if not {"province", flag, "bio_share", "waste_share"}.issubset(frame):
+        raise ValueError(f"Expected a year-end AF share map, not annual raster weights: {path}")
+    if (not frame.index.is_unique or set(frame.index) != set(roster.index)
+            or not frame["province"].reindex(roster.index).equals(roster)):
+        raise ValueError(f"Year-end AF map does not match annual fleet IDs and provinces: {path}")
+    if frame[flag].isna().any() or set(frame.index[frame[flag]]) != set(eligible_ids):
+        raise ValueError(f"Year-end AF map disagrees with the production cohort: {path}")
+    shares = frame[["bio_share", "waste_share"]].astype(float)
+    totals = shares.groupby(frame["province"]).sum()
+    if (not np.isfinite(shares).all().all() or (shares < 0).any().any()
+            or (shares.loc[~frame[flag]] != 0).any().any() or (totals > 1 + 1e-9).any().any()):
+        raise ValueError(f"Invalid year-end AF shares: {path}")
+    return shares["bio_share"].to_dict(), shares["waste_share"].to_dict()
+
+
+def apply_af_year_end_handoff(data, root, availability, *, native_grid=False):
+    """Install the post-2025 map while keeping the annual calibration intact."""
+    if root is None:
+        return
+    cohort_path = root / "annual_and_year_end_cohorts.csv"
+    map_path = root / "af_access_eoy_150_50.csv"
+    if not any(p.exists() for p in (cohort_path, map_path, root / "line_availability.csv")):
+        return  # Historical fleets without a year-end roster use their original map.
+    flag = "year_end_production_candidate"
+    cohort = pd.read_csv(cohort_path, dtype={flag: "boolean"}).set_index("line_id")
+    plants = data["plants"]
+    roster = plants.set_index("plant_id")["province"]
+    if (not cohort.index.is_unique or set(cohort.index) != set(roster.index)
+            or not cohort["province"].reindex(roster.index).equals(roster)
+            or cohort[flag].isna().any()):
+        raise ValueError(f"AF opening cohort does not match the annual roster: {cohort_path}")
+    eligible = tuple(sorted(int(i) for i in cohort.index[cohort[flag]]))
+    annual_only = {i for i, e in availability.items() if e["confirmed_unavailable_by"] <= "2025-12-31"}
+    if set(roster.index) - set(eligible) != annual_only:
+        raise ValueError("AF opening cohort disagrees with dated year-end availability")
+    # Compiled working fleets have paired 5 km maps. Retain native geometry
+    # for archived fleets that predate those inputs.
+    geometry = data.get("af_delivery_settings", {}).get("future_geometry", "grid5km_150_50")
+    grid5 = root / f"af_access_eoy_{geometry}.csv"
+    data["af_biomass_input_raster"] = biomass_raster(root, _cfg_runtime.DATA_RAW).name
+    use_grid5 = (grid5.is_file() or data["af_biomass_input_raster"] == W5_BIOMASS_RASTER
+                 or root.name in {"20261124_working", "20261124_working_exclude_1606"})
+    if use_grid5 and not native_grid:
+        from src_v5.model.af_source_pool import DEFAULT_RETAINED_MASS_FRACTION, POLICY
+        data["af_release_retained_mass_fraction"] = DEFAULT_RETAINED_MASS_FRACTION
+        map_path = grid5
+        data["af_source_pool"] = POLICY
+    bio, waste = read_af_eoy_shares(map_path, plants, eligible)
+    data["af_share_bio_base_year"] = data["af_share_bio"]
+    data["af_share_wst_base_year"] = data["af_share_wst"]
+    data["af_share_bio"], data["af_share_wst"] = bio, waste
+    data["af_eoy_eligible_ids"] = eligible
+    data["af_eoy_allocation_sha256"] = sha256(map_path)
+    data["_af_plant_access_mode"] = "real_year_end_access"
+    group_file = map_path.with_name(map_path.stem.replace("af_access_eoy_", "af_release_groups_") + ".json")
+    data["af_release_policy"] = "limited_v1"
+    data["af_release_group_file"] = group_file.name
+    data["af_release_group_sha256"] = sha256(group_file)
+    data["af_release_central_sha256"] = data["af_release_group_sha256"]
+    if not native_grid and data.get("af_delivery_settings", {}).get("allocation_policy") == CELL_MATCH:
+        data["af_release_policy"] = CELL_MATCH
+        data["af_source_pool"] = "individual_cells_5km"
+        data["af_cells_sha256"] = sha256(root / "af_cells.npz")
+        data.pop("af_release_retained_mass_fraction", None)
+    if data.get("af_delivery_settings"):
+        from src_v5.model.af_freight import register_geometry
+        register_geometry(data, group_file)
+        data["af_freight_central_sha256"] = data["af_freight_sha256"]
 
 
 def build_af_expansion_ceiling(years):
@@ -504,6 +592,20 @@ def pools_present(pools):
     return sorted({p for (p, _) in pools})
 
 
+def baseyear_utilization_upper_bounds(plant_ids):
+    """Maximum 2025 output relative to 310-day capacity for dated part-year assets."""
+    path = V5_DATA / "baseyear_output_bounds.csv"
+    ids = {int(i) for i in plant_ids}
+    if not path.is_file():
+        return dict.fromkeys(ids, 1.0)
+    limits = pd.read_csv(path).set_index("line_id", verify_integrity=True)
+    if not set(limits.index).issubset(ids):
+        raise ValueError("Base-year activity bounds include a line outside the active model roster")
+    if not limits.max_utilization.between(0, 1).all():
+        raise ValueError("Base-year activity bounds must be finite fractions between zero and one")
+    return {**dict.fromkeys(ids, 1.0), **limits.max_utilization.astype(float).to_dict()}
+
+
 def build_baseyear_plant_utilization(plants_df, liao_df, cement_output_path):
     """Construct a feasible, province-anchored 2025 utilization vector."""
     output = pd.read_csv(cement_output_path)
@@ -517,15 +619,29 @@ def build_baseyear_plant_utilization(plants_df, liao_df, cement_output_path):
     df = plants_df[["plant_id", "province", "capacity"]].copy()
     df["annual_capacity_kt"] = pd.to_numeric(df["capacity"], errors="coerce") * CAPACITY_T_DAY_TO_KT_YR
     province_capacity = df.groupby("province")["annual_capacity_kt"].sum().to_dict()
+    upper = baseyear_utilization_upper_bounds(df.plant_id)
     utilization = {}
     realized_by_province = {}
     for prov, sub in df.groupby("province"):
         target = float(clinker_kt.get(str(prov), 0.0))
         capacity = float(province_capacity.get(prov, 0.0))
         u = min(target / capacity, 1.0) if capacity > 0 else 0.0
-        for row in sub.itertuples(index=False):
-            utilization[int(row.plant_id)] = u
-        realized_by_province[str(prov)] = u * capacity
+        caps = sub.annual_capacity_kt.to_numpy()
+        limits = sub.plant_id.map(upper).to_numpy()
+        if np.any(limits < u):
+            # Raise the common rate on unconstrained kilns to make up the
+            # part-year shortfall, within each remaining line's own ceiling.
+            lo, hi = u, 1.0
+            for _ in range(50):
+                middle = (lo + hi) / 2
+                if np.dot(caps, np.minimum(middle, limits)) < target:
+                    lo = middle
+                else:
+                    hi = middle
+            u = hi
+        values = np.minimum(u, limits)
+        utilization.update(zip(sub.plant_id.astype(int), values))
+        realized_by_province[str(prov)] = float(np.dot(values, caps)) if np.any(limits < 1) else u * capacity
 
     total_realized_kt = sum(realized_by_province.values())
     national_cement_mt = 1693.0
@@ -639,22 +755,57 @@ def build_province_af_pool_ktce(biomass_df, waste_df, prov_list, years):
     accessibility following the v3 maturity schedule.
     """
     biomass_pool = {}
+    category_share = {}
     if not biomass_df.empty and AF_BIOMASS_POOL_COLUMN in biomass_df.columns:
+        lhv = dict(getattr(_cfg_runtime, "AF_BIOMASS_CATEGORY_LHV_GJ_PER_T", {}) or {})
+        lhv_agri = float(lhv.get("agri", 0.0))
+        lhv_forest = float(lhv.get("forest", 0.0))
         for _, row in biomass_df.iterrows():
             prov = str(row["province_cn"])
             ej = float(row.get(AF_BIOMASS_POOL_COLUMN, 0.0) or 0.0)
             biomass_pool[prov] = ej * 1e9 / GJ_PER_TCE / 1000.0
+            e_agri = float(row.get("agri_res_mt", 0.0) or 0.0) * lhv_agri
+            e_forest = float(row.get("fores_res_mt", 0.0) or 0.0) * lhv_forest
+            if e_agri + e_forest > 0:
+                category_share[prov] = e_agri / (e_agri + e_forest)
 
     waste_base = {}
     waste_high = {}
+    # The waste reference year is a fleet setting: the central W5 rosters use 2020
+    # (Huang et al. 2026 municipal-waste table), historical rosters keep 2018 so
+    # earlier runs stay reproducible.
+    reference_year = int(
+        (delivery_settings(_cfg_runtime.FLEET_REVISION_DIR) or {}).get(
+            "waste_reference_year", AF_WASTE_REFERENCE_YEAR
+        )
+    )
     if not waste_df.empty and "year_hist" in waste_df.columns:
-        sub = waste_df[waste_df["year_hist"] == AF_WASTE_REFERENCE_YEAR]
+        sub = waste_df[waste_df["year_hist"] == reference_year]
+        if sub.empty:
+            raise ValueError(
+                f"af_waste_supply.csv has no rows for waste reference year {reference_year}"
+            )
+        missing = sorted(set(prov_list) - set(sub["province_cn"]))
+        if missing:
+            raise ValueError(
+                f"af_waste_supply.csv lacks {reference_year} rows for: {missing}"
+            )
         for _, row in sub.iterrows():
             prov = str(row["province_cn"])
             base_kt = float(row.get(AF_WASTE_POOL_COLUMN, 0.0) or 0.0)
             high_kt = float(row.get(AF_WASTE_POOL_HIGH_COLUMN, base_kt) or base_kt)
             waste_base[prov] = base_kt * MSW_TCE_PER_KT
             waste_high[prov] = high_kt * MSW_TCE_PER_KT
+
+    growth_on = bool(getattr(_cfg_runtime, "AF_BIOMASS_GROWTH_ENABLED", False))
+    ratios = dict(getattr(_cfg_runtime, "AF_BIOMASS_GROWTH_2050_RATIO", {}) or {})
+    fallback = tuple(getattr(_cfg_runtime, "AF_BIOMASS_GROWTH_NATIONAL_RATIO", (1.0, 1.0)))
+    base_year = int(getattr(_cfg_runtime, "AF_BIOMASS_GROWTH_BASE_YEAR", 2020))
+    horizon = int(getattr(_cfg_runtime, "AF_BIOMASS_GROWTH_HORIZON_YEAR", 2050))
+    first_year = int(getattr(_cfg_runtime, "AF_BIOMASS_GROWTH_FIRST_MODEL_YEAR", 2030))
+    if growth_on and horizon <= base_year:
+        raise ValueError("AF_BIOMASS_GROWTH_HORIZON_YEAR must exceed the base year")
+    span = float(max(horizon - base_year, 1))
 
     result = {}
     channel = {}
@@ -666,10 +817,19 @@ def build_province_af_pool_ktce(biomass_df, waste_df, prov_list, years):
         for yr in years:
             bio_maturity = float(AF_BIOMASS_ACCESS_MATURITY.get(int(yr), 1.0))
             waste_maturity = float(AF_WASTE_ACCESS_MATURITY.get(int(yr), 0.0))
-            bio = bio_full * bio_maturity
+            growth = 1.0
+            if growth_on and int(yr) >= first_year:
+                g_agri, g_forest = ratios.get(prov, fallback)
+                weight = category_share.get(prov)
+                if weight is None:
+                    weight, g_agri, g_forest = 0.5, fallback[0], fallback[1]
+                step = min(1.0, max(0.0, (int(yr) - base_year) / span))
+                growth = (weight * (1.0 + (float(g_agri) - 1.0) * step)
+                          + (1.0 - weight) * (1.0 + (float(g_forest) - 1.0) * step))
+            bio = bio_full * bio_maturity * growth
             waste = base + waste_maturity * max(0.0, high - base)
             result[(prov, int(yr))] = bio + waste
-            channel[(prov, int(yr))] = {"bio": bio, "wst": waste}
+            channel[(prov, int(yr))] = {"bio": bio, "wst": waste, "bio_growth": growth}
     return result, channel
 
 
@@ -896,7 +1056,33 @@ def build_province_market_points(nodes_df):
     return points
 
 
-def load_all():
+def load_line_availability(plants):
+    """Dated events that bound dispatch after the annual base-year calibration."""
+    root = _cfg_runtime.FLEET_REVISION_DIR
+    if root is None or not (root / "line_availability.csv").exists():
+        return {}
+    path = root / "line_availability.csv"
+    frame = pd.read_csv(path, dtype=str, keep_default_na=False)
+    required = {"line_id", "confirmed_unavailable_by", "source_url", "reason"}
+    if not required.issubset(frame):
+        raise ValueError(f"Incomplete line availability schema in {path}")
+    ids = pd.to_numeric(frame["line_id"], errors="raise")
+    if ((ids != ids.astype(int)).any() or ids.duplicated().any()
+            or not set(ids).issubset(plants["plant_id"])):
+        raise ValueError(f"Duplicate or unknown line identity in {path}")
+    dates = pd.to_datetime(frame["confirmed_unavailable_by"], format="%Y-%m-%d", errors="raise")
+    if dates.isna().any() or frame["source_url"].str.strip().eq("").any():
+        raise ValueError(f"Missing dated evidence in {path}")
+    reasons = {"verified_permanent_closure", "inactive_at_2025_year_end"}
+    if not set(frame["reason"]).issubset(reasons):
+        raise ValueError(f"Unknown line availability reason in {path}")
+    return {
+        int(i): {"confirmed_unavailable_by": d.date().isoformat(), "reason": reason, "source_url": url}
+        for i, d, reason, url in zip(ids, dates, frame["reason"], frame["source_url"])
+    }
+
+
+def load_all(*, native_grid=False, provincial_cement_market=False, reviewed_storage=True):
     """
     Load all data needed for v5 model.
     Returns a dict with all data structures.
@@ -970,7 +1156,19 @@ def load_all():
     regional_demand_on = bool(
         getattr(_cfg_runtime, "ENABLE_REGIONAL_DEMAND", ENABLE_REGIONAL_DEMAND)
     )
-    if regional_demand_on:
+    paper_market = None
+    if provincial_cement_market:
+        from src_v5.provincial_market_inputs import MODE, load_market
+        if not regional_demand_on:
+            raise ValueError("Provincial cement balance requires regional demand")
+        paper_market, paper_provenance = load_market(T_LIST)
+        shares = paper_market["demand_shares"]
+        province_shares_by_year = {
+            int(y): dict(zip(frame.province, frame.share)) for y, frame in shares.groupby("year")
+        }
+        province_demand_shares = province_shares_by_year[2025]
+        demand_nodes = province_market_points = market_nodes = market_node_shares_by_year = demand_arcs = None
+    elif regional_demand_on:
         # Descriptive 50 km layer: positions the market nodes, carries the 65/35
         # variance evidence, feeds figures. Not balanced in the model.
         demand_nodes = load_demand_nodes()
@@ -1032,6 +1230,7 @@ def load_all():
         plants, storage,
         max_km=TRANSPORT_MAX_KM,
         k_nearest=NEAREST_SINKS_PER_PLANT,
+        extra_dsa=_cfg_runtime.EXTRA_DSA_BY_COST if reviewed_storage else 0, cfg=_cfg_runtime,
     )
 
     # ── v3 CCS additions ─────────────────────────────────────────────────
@@ -1118,6 +1317,7 @@ def load_all():
         "province_af_pool_ktce": province_af_pool_ktce,
         # Observed base year and external technology paths
         "baseyear_utilization": baseyear_utilization,
+        "baseyear_utilization_upper": baseyear_utilization_upper_bounds(baseyear_utilization),
         "baseyear_province_clinker_kt": baseyear_province_clinker_kt,
         "baseyear_province_gap_kt": baseyear_province_gap_kt,
         "baseyear_af_supply_ktce": baseyear_af_supply_ktce,
@@ -1130,8 +1330,8 @@ def load_all():
         "market_nodes": market_nodes,                 # optimization geography
         "market_node_shares_by_year": market_node_shares_by_year,  # {year: {node_id: share}}
         "demand_arcs": demand_arcs,                   # {(plant_id, node_id): km}
-        "demand_market_unit": str(DEMAND_MARKET_UNIT),
-        "demand_node_layer_used_in_optimization": bool(DEMAND_NODE_LAYER_USED_IN_OPTIMIZATION),
+        "demand_market_unit": MODE if paper_market is not None else str(DEMAND_MARKET_UNIT),
+        "demand_node_layer_used_in_optimization": bool(DEMAND_NODE_LAYER_USED_IN_OPTIMIZATION) and paper_market is None,
         "regional_demand_enabled": regional_demand_on,
         "ee_path": ee_external_path,
         "external_technology_path_table": external_paths,
@@ -1151,4 +1351,20 @@ def load_all():
 
     print(f"\n  Total load time: {time.time()-t0:.2f}s")
     print("=" * 60)
+    if paper_market is not None:
+        data["provincial_cement_market"] = paper_market
+        data["market_input_provenance"] = paper_provenance
+    availability = load_line_availability(plants)
+    if availability:
+        data["line_availability"] = availability
+    delivery = delivery_settings(_cfg_runtime.FLEET_REVISION_DIR)
+    if delivery is not None:
+        if not np.allclose(af_biomass["bio_access_factor_base"], delivery["bio_access_factor"]):
+            raise ValueError("Biomass supply and delivered-fuel settings disagree on the industry share")
+        data["af_delivery_settings"] = delivery
+        data["af_fuel_carbon_accounting"] = "split_w5_v1"
+    apply_af_year_end_handoff(data, _cfg_runtime.FLEET_REVISION_DIR, availability, native_grid=native_grid)
+    if _cfg_runtime.REVIEWED_CELL_FLEET and reviewed_storage:
+        data["transport_storage_learning"] = False
+        data["sink_graph"] = "expanded"
     return data

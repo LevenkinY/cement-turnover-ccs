@@ -1,5 +1,5 @@
 """
-V4 result extraction and saving.
+V5 result extraction and saving.
 
 The solver writes one compact ``<scenario>_results.json`` file.  This module
 expands that JSON into V3-style semantic tables for validation, plotting, and
@@ -20,6 +20,9 @@ from src_v5.config_v5 import (
     BASE_YEAR,
     CAPACITY_T_DAY_TO_KT_YR,
     CCS_ROLLOUT_PARAMS,
+    DATA_INPUT,
+    SCM_CSV,
+    TIER_CSV,
     PERIOD_WEIGHTS,
     PLANT_DEFAULT_COMMISSION_YEAR,
     PLANT_LIFETIME_YEARS,
@@ -35,10 +38,9 @@ SCENARIOS = [
     "S4_storage_300km",
     "S5_offshore_parity",
 ]
-ROOT = PROJECT_ROOT
-PLANT_DATA_PATH = ROOT / "data" / "model_input" / "plants" / "plant_data.xlsx"
-PLANT_TIER_PATH = ROOT / "data" / "model_input" / "plants" / "plant_location_tier.csv"
-SCM_PROXY_PATH = ROOT / "data" / "model_input" / "regional" / "scm_proxy.csv"
+PLANT_DATA_PATH = DATA_INPUT / "plants" / "plant_data.xlsx"
+PLANT_TIER_PATH = TIER_CSV
+SCM_PROXY_PATH = SCM_CSV
 DEFAULT_COLUMNS = {
     "same_site_renewal_decisions": [
         "period", "plant_idx", "plant_id", "province", "capacity", "operating",
@@ -79,7 +81,7 @@ DEFAULT_COLUMNS = {
 
 
 def load_results(results_dir, scenario):
-    """Load compact V4 JSON for one scenario."""
+    """Load compact V5 JSON for one scenario."""
     path = Path(results_dir) / f"{scenario}_results.json"
     if not path.exists():
         return None
@@ -161,6 +163,18 @@ def _load_plant_metadata() -> pd.DataFrame:
     return df
 
 
+def _solved_metadata(results):
+    """Prefer the cohort embedded by the run to any subsequently selected fleet."""
+    if "plant_metadata" not in results:
+        return _load_plant_metadata()
+    meta = pd.DataFrame(results["plant_metadata"])
+    meta["plant_id"] = meta["plant_id"].astype(str)
+    solved = {str(i) for i in results["plants"]}
+    if meta["plant_id"].duplicated().any() or set(meta["plant_id"]) != solved:
+        raise ValueError("Embedded fleet does not match the solved plant IDs")
+    return meta
+
+
 def _load_location_tier_map() -> dict[str, str]:
     if not PLANT_TIER_PATH.exists():
         return {}
@@ -230,6 +244,43 @@ def _plant_value(pdata, key, year, default=0.0):
     return _period_dict(pdata.get(key, {}), year, default)
 
 
+def _capture_fields(gross, net, fossil, physical, credit, budget, utility):
+    return {
+        "physical_captured_co2_kt": physical,
+        "captured_fossil_process_kt": fossil,
+        "captured_biogenic_co2_kt": physical - fossil,
+        "credited_fossil_process_storage_kt": gross - net - credit,
+        "biomass_dsa_credit_kt": credit,
+        "credited_storage_kt": gross - net,
+        "net_direct_before_biomass_credit_kt": net + credit,
+        "budget_co2_kt": budget,
+        "capture_utility_co2_kt": utility,
+    }
+
+
+def _plant_capture(p, year):
+    net = _num(_plant_value(p, "co2_net_commercial", year, _plant_value(p, "co2_net", year)))
+    fossil = _num(_plant_value(p, "captured_commercial", year, _plant_value(p, "captured", year)))
+    return _capture_fields(
+        _num(_plant_value(p, "co2_gross", year)), net, fossil,
+        _num(_plant_value(p, "captured_physical", year, fossil)),
+        _num(_plant_value(p, "biomass_dsa_credit_kt", year)),
+        _num(_plant_value(p, "budget_co2_kt", year, net)),
+        _num(_plant_value(p, "capture_utility_co2_kt", year)),
+    )
+
+
+def _annual_capture(s):
+    net = _num(s.get("net_co2_commercial_kt", s.get("net_co2_kt")))
+    fossil = _num(s.get("commercial_captured_co2_kt", s.get("captured_co2_kt")))
+    return _capture_fields(
+        _num(s.get("gross_co2_kt")), net, fossil,
+        _num(s.get("physical_captured_co2_kt", s.get("captured_co2_gross_kt", fossil))),
+        _num(s.get("biomass_dsa_credit_kt")), _num(s.get("budget_co2_kt", net)),
+        _num(s.get("capture_utility_co2_kt")),
+    )
+
+
 def national_summary(results):
     """Build national annual summary. Keeps legacy name used by V4 figures."""
     rows = []
@@ -241,9 +292,13 @@ def national_summary(results):
             "net_co2_kt": _num(s.get("net_co2_kt")),
             "net_co2_mt": _num(s.get("net_co2_kt")) / 1000.0,
             "net_co2_commercial_kt": _num(s.get("net_co2_commercial_kt", s.get("net_co2_kt"))),
-            "captured_co2_kt": _num(s.get("captured_co2_kt")),
-            "captured_co2_mt": _num(s.get("captured_co2_kt")) / 1000.0,
-            "commercial_captured_co2_kt": _num(s.get("commercial_captured_co2_kt")),
+            **_annual_capture(s),
+            "captured_co2_kt": _annual_capture(s)["physical_captured_co2_kt"],
+            "captured_co2_mt": _annual_capture(s)["physical_captured_co2_kt"] / 1000.,
+            "commercial_captured_co2_kt": _annual_capture(s)["captured_fossil_process_kt"],
+            "biomass_dsa_stored_kt": s.get("biomass_dsa_stored_kt"),
+            "captured_rdf_biogenic_kt": s.get("captured_rdf_biogenic_kt"),
+            "ccs_reconnected_ktpa": s.get("ccs_reconnected_ktpa"),
             "observed_pilot_captured_co2_kt": _num(s.get("observed_pilot_captured_co2_kt")),
             "reduction_vs_baseline": s.get("reduction_vs_baseline"),
             "n_plants_operating": int(round(_num(s.get("n_plants_operating")))),
@@ -305,7 +360,9 @@ def plant_summary(results, cap_map=None):
             row[f"x_af_{yr}"] = round(_num(_plant_value(pdata, "x_af", yr)), 4)
             row[f"gross_co2_{yr}"] = round(_num(_plant_value(pdata, "co2_gross", yr)), 4)
             row[f"net_co2_{yr}"] = round(_num(_plant_value(pdata, "co2_net", yr)), 4)
-            row[f"captured_{yr}"] = round(_num(_plant_value(pdata, "captured", yr)), 4)
+            capture = _plant_capture(pdata, yr)
+            row[f"captured_{yr}"] = round(capture["physical_captured_co2_kt"], 4)
+            row[f"credited_storage_kt_{yr}"] = round(capture["credited_storage_kt"], 4)
         row["cumulative_net_co2_kt_year"] = sum(
             PERIOD_WEIGHTS.get(int(year), 0.0) * _num(value)
             for year, value in pdata.get("co2_net", {}).items()
@@ -320,6 +377,11 @@ def plant_summary(results, cap_map=None):
     return pd.DataFrame(rows)
 
 
+def _availability_event(results, pid):
+    events = results.get("line_availability", {})
+    return events.get(str(pid)) or events.get(int(pid)) or {}
+
+
 def operation_status(results, meta):
     cap, prov, city = _plant_meta_maps(meta)
     rows = []
@@ -329,8 +391,13 @@ def operation_status(results, meta):
     }
     for pid in _plant_ids(results):
         pdata = results["plants"][pid]
+        event = _availability_event(results, pid)
+        deadline = event.get("confirmed_unavailable_by", "")
         for yr in YEARS:
             operating = int(round(_num(_plant_value(pdata, "y", yr))))
+            if deadline and yr > BASE_YEAR and yr >= int(deadline[:4]):
+                if operating or _num(_plant_value(pdata, "u", yr)) > 1e-6 or _num(_plant_value(pdata, "r", yr)) > 0.5:
+                    raise ValueError(f"Output contradicts recorded unavailability: line {pid}, year {yr}")
             rows.append({
                 "period": yr,
                 "plant_idx": pid,
@@ -343,6 +410,9 @@ def operation_status(results, meta):
                 "is_ccs_plant": int(round(_num(_plant_value(pdata, "z", yr)))),
                 "is_observed_initial_ccs_site": int(str(pid) in observed_sites),
                 "retired": int(operating == 0),
+                "exit_category": _plant_value(pdata, "exit_category", yr, None),
+                "confirmed_unavailable_by": deadline,
+                "unavailability_reason": event.get("reason", ""),
             })
     return pd.DataFrame(rows)
 
@@ -387,6 +457,8 @@ def af_plant_shares(results, meta):
                 "u_af": _num(_plant_value(pdata, "uaf", yr)),
                 "z_u_af": _num(_plant_value(pdata, "uaf", yr)),
                 "af_supply_ktce": _num(_plant_value(pdata, "af_supply_ktce", yr)),
+                "af_bio_ktce": _plant_value(pdata, "af_bio_ktce", yr, np.nan),
+                "af_waste_ktce": _plant_value(pdata, "af_waste_ktce", yr, np.nan),
             })
     return pd.DataFrame(rows)
 
@@ -401,7 +473,8 @@ def ccs_plant_details(results, meta):
     for pid in _plant_ids(results):
         pdata = results["plants"][pid]
         for yr in YEARS:
-            captured = _num(_plant_value(pdata, "captured", yr))
+            capture = _plant_capture(pdata, yr)
+            captured = capture["physical_captured_co2_kt"]
             commercial = _num(_plant_value(pdata, "captured_commercial", yr))
             observed = _num(_plant_value(pdata, "captured_observed_pilot", yr))
             gross = _num(_plant_value(pdata, "co2_gross", yr))
@@ -427,8 +500,11 @@ def ccs_plant_details(results, meta):
                 "captured": captured,
                 "actual_emission": gross,
                 "net_emission": _num(_plant_value(pdata, "co2_net", yr)),
-                "capture_rate": captured / gross if gross > 1e-9 else 0.0,
-                "commercial_capture_load": commercial / k if k > 1e-9 else 0.0,
+                **capture,
+                "capture_rate": commercial / gross if gross > 1e-9 else 0.0,
+                "captured_physical": _num(_plant_value(pdata, "captured_physical", yr, commercial)),
+                "commercial_capture_load": (_num(_plant_value(pdata, "captured_physical", yr, commercial))
+                                            / k if k > 1e-9 else 0.0),
             })
     return pd.DataFrame(rows)
 
@@ -454,6 +530,9 @@ def ccs_decisions(results, meta):
                 "capacity": row["capacity"],
                 "operating": row["operating"],
                 "captured": row["captured"],
+                "physical_captured_co2_kt": row["physical_captured_co2_kt"],
+                "captured_fossil_process_kt": row["captured_fossil_process_kt"],
+                "credited_storage_kt": row["credited_storage_kt"],
                 "captured_commercial": row["captured_commercial"],
                 "k_ccs_kt": row["k_ccs_kt"],
                 "new_installation": int(z == 1 and prev_z == 0),
@@ -484,9 +563,12 @@ def plant_emission_balance(results, meta):
                 "co2_fuel": _num(_plant_value(pdata, "co2_fuel", yr)),
                 "co2_process": _num(_plant_value(pdata, "co2_process", yr)),
                 "actual_direct_emissions": gross,
+                "treated_smoke_fraction": _plant_value(pdata, "treated_smoke_fraction", yr),
+                **_plant_capture(pdata, yr),
+                "ccs_reconnected_ktpa": _num(_plant_value(pdata, "ccs_reconnected_ktpa", yr)),
                 "captured_commercial": commercial,
                 "captured_observed_pilot": observed,
-                "captured": commercial + observed,
+                "captured": _plant_capture(pdata, yr)["physical_captured_co2_kt"],
                 "residual_after_capture": _num(_plant_value(pdata, "co2_net", yr)),
                 "residual_after_commercial_capture": _num(_plant_value(pdata, "co2_net_commercial", yr)),
             })
@@ -501,16 +583,18 @@ def emissions(results):
             "gross_direct_emission": _num(s.get("gross_co2_kt")),
             "commercial_captured_co2": _num(s.get("commercial_captured_co2_kt")),
             "observed_pilot_captured_co2": _num(s.get("observed_pilot_captured_co2_kt")),
-            "captured_co2": _num(s.get("captured_co2_kt")),
+            **_annual_capture(s),
+            "captured_co2": _annual_capture(s)["physical_captured_co2_kt"],
             "residual_direct_emission_after_capture": _num(s.get("net_co2_kt")),
             "direct_emission": _num(s.get("net_co2_kt")),
-            "electricity_emission": 0.0,
-            "ccs_energy_emission": 0.0,
-            "elec_energy_emission": 0.0,
-            "h2_energy_emission": 0.0,
-            "indirect_emission": 0.0,
-            "total_emission": _num(s.get("net_co2_kt")),
-            "captured": _num(s.get("captured_co2_kt")),
+            "electricity_emission": None,
+            "ccs_energy_emission": s.get("capture_utility_co2_kt") if results.get("effective_config", {}).get("capture_utility_case", "direct") != "direct" else None,
+            "elec_energy_emission": None,
+            "h2_energy_emission": None,
+            "indirect_emission": None,
+            "total_emission": _annual_capture(s)["budget_co2_kt"],
+            "total_emission_boundary": "model_budget",
+            "captured": _annual_capture(s)["physical_captured_co2_kt"],
             "net_emission": _num(s.get("net_co2_kt")),
             "reduction_vs_baseline": s.get("reduction_vs_baseline"),
         })
@@ -596,12 +680,13 @@ def costs(results):
         discounted = data.get("components_discounted_kCNY", {}) or {}
         diagnostics = data.get("diagnostics_nominal_kCNY", {}) or {}
         diagnostics_disc = data.get("diagnostics_discounted_kCNY", {}) or {}
-        ccs_cost = sum(_num(components.get(k)) for k in ["ccs_capex", "ccs_opex"])
+        ccs_cost = sum(_num(components.get(k)) for k in ["ccs_capex", "ccs_reconnection", "ccs_opex", "ccs_terminal_credit"])
         storage_cost = sum(_num(components.get(k)) for k in ["dsa_storage", "eor_storage"])
         row = {
             "period": yr,
             "ee_cost": _num(components.get("ee_capex")) + _num(components.get("ee_opex")),
-            "af_cost": _num(components.get("af_capex")) + _num(components.get("af_opex")) + _num(components.get("fuel")),
+            "af_cost": (_num(components.get("af_capex")) + _num(components.get("af_opex"))
+                        + _num(diagnostics.get("af_fuel_delta", components.get("fuel"))) + _num(components.get("af_freight_delta"))),
             "arm_cost": _num(components.get("arm_capex")) + _num(components.get("arm_opex")),
             "lcc_cost": 0.0,
             "ccs_cost": ccs_cost,
@@ -609,14 +694,19 @@ def costs(results):
             "h2_cost": 0.0,
             "pipeline_cost": _num(components.get("transport")) + _num(components.get("hub")),
             "storage_cost": storage_cost,
-            "carbon_cost": _num(diagnostics.get("carbon")),
-            "shutdown_cost": 0.0,
+            "carbon_cost": _num(components.get("carbon")),
+            "shutdown_cost": _num(components.get("early_retirement")),
+            "capacity_retention_cost": _num(components.get("capacity_retention")),
+            "high_load_cost": _num(components.get("high_load_operating_cost")),
+            "dispatch_cost": _num(components.get("dispatch_fuel")),
+            "baseline_fuel_cost": _num(components.get("fuel")) - _num(diagnostics.get("af_fuel_delta", components.get("fuel"))),
+            "product_transport_cost": _num(components.get("cement_equivalent_transport", components.get("clinker_transport"))),
             "same_site_renewal_cost": _num(
                 components.get(
                     "same_site_renewal_capex",
                     components.get("rebuild_capex"),
                 )
-            ),
+            ) + _num(components.get("renewal_terminal_credit")),
             "util_anchor_cost": _num(components.get("utilization_shortfall")),
             "eor_revenue": _num(components.get("eor_revenue_credit")),
             "discount_factor": data.get("discount_factor"),
@@ -624,8 +714,12 @@ def costs(results):
             "discounted_cost": data.get("discounted_total_kCNY"),
             "system_cost": data.get("nominal_total_kCNY"),
             "discounted_system_cost": data.get("discounted_total_kCNY"),
-            "discounted_carbon_cost": _num(diagnostics_disc.get("carbon")),
+            "discounted_carbon_cost": _num(discounted.get("carbon")),
         }
+        groups = results.get("cost_calibers", {}).get("component_groups", {})
+        for name, keys in groups.items():
+            row[f"group_nominal_{name}_kCNY"] = sum(components.get(k, 0.) for k in keys)
+            row[f"group_discounted_{name}_kCNY"] = sum(discounted.get(k, 0.) for k in keys)
         row.update(_flatten("nominal", components))
         row.update(_flatten("discounted", discounted))
         row.update(_flatten("diagnostic_nominal", diagnostics))
@@ -753,14 +847,16 @@ def af_resource_utilization(results):
                     "province": province,
                     "period": yr,
                     "af_used_ktce": _num(ydata.get("used_ktce")),
-                    "af_pool_ktce": _num(ydata.get("pool_ktce")),
-                    "af_resource_utilization": _num(ydata.get("utilization")),
+                    "af_pool_ktce": _num(ydata.get("pool_ktce"), np.nan),
+                    **{k: ydata.get(k, np.nan) for k in
+                       ("bio_used_ktce", "bio_pool_ktce", "waste_used_ktce", "waste_pool_ktce")},
+                    "af_resource_utilization": _num(ydata.get("utilization"), np.nan),
                 })
         return pd.DataFrame(rows)
 
     bridge = None
     try:
-        bridge = province_frontend_ccs_bridge(results, _load_plant_metadata())
+        bridge = province_frontend_ccs_bridge(results, _solved_metadata(results))
     except Exception:
         bridge = pd.DataFrame()
     if bridge is None or bridge.empty:
@@ -807,6 +903,7 @@ def residual_emissions_by_province(results, meta):
         commercial_captured_co2=("captured_commercial", "sum"),
         observed_pilot_captured_co2=("captured_observed_pilot", "sum"),
         captured_co2=("captured", "sum"),
+        **{key: (key, "sum") for key in _annual_capture({})},
         residual_direct_emission_after_capture=("residual_after_capture", "sum"),
     ).reset_index()
     grouped["capacity_weighted_utilization"] = (
@@ -825,7 +922,7 @@ def residual_emissions_by_province(results, meta):
             on=["province_cn", "period"],
             how="left",
         )
-    grouped["capture_share_of_direct"] = grouped["captured_co2"] / grouped["gross_direct_emission"].replace(0, np.nan)
+    grouped["capture_share_of_direct"] = grouped["captured_fossil_process_kt"] / grouped["gross_direct_emission"].replace(0, np.nan)
     return grouped.fillna({"capture_share_of_direct": 0.0})
 
 
@@ -848,7 +945,7 @@ def province_frontend_ccs_bridge(results, meta):
     prov["actual_direct_emissions"] = prov["gross_direct_emission"]
     prov["actual_captured"] = prov["captured_co2"]
     prov["actual_residual_after_capture"] = prov["residual_direct_emission_after_capture"]
-    prov["capture_share_of_direct"] = prov["actual_captured"] / prov["actual_direct_emissions"].replace(0, np.nan)
+    prov["capture_share_of_direct"] = prov["captured_fossil_process_kt"] / prov["actual_direct_emissions"].replace(0, np.nan)
     return prov.fillna({"capture_share_of_direct": 0.0, "af_supply_ktce": 0.0, "avg_af_share": 0.0})
 
 
@@ -857,7 +954,7 @@ def national_frontend_ccs_bridge(results):
     rows = []
     for _, s in nat.iterrows():
         gross = _num(s.get("gross_co2_kt"))
-        captured = _num(s.get("captured_co2_kt"))
+        captured = _num(s.get("physical_captured_co2_kt"))
         rows.append({
             "period": int(s["year"]),
             "cement_production_proxy": s.get("cement_demand_mt"),
@@ -865,6 +962,7 @@ def national_frontend_ccs_bridge(results):
             "gross_direct_emission": gross,
             "commercial_captured_co2": s.get("commercial_captured_co2_kt"),
             "observed_pilot_captured_co2": s.get("observed_pilot_captured_co2_kt"),
+            **_annual_capture(s),
             "captured_co2": captured,
             "residual_direct_emission_after_capture": s.get("net_co2_kt"),
             "actual_direct_emissions": gross,
@@ -881,11 +979,12 @@ def national_frontend_ccs_bridge(results):
             "clinker_production": s.get("clinker_production_kt"),
             "operating_capacity": s.get("clinker_production_kt") / max(_num(s.get("avg_utilization")), 1e-9),
             "production_surplus": s.get("clinker_balance_gap_kt"),
-            "capture_share_of_direct": captured / gross if gross > 1e-9 else 0.0,
+            "capture_share_of_direct": s["captured_fossil_process_kt"] / gross if gross > 1e-9 else 0.0,
             "direct_emission": s.get("net_co2_kt"),
             "captured": captured,
-            "indirect_emission": 0.0,
-            "total_emission": s.get("net_co2_kt"),
+            "indirect_emission": None,
+            "total_emission": s.get("budget_co2_kt"),
+            "total_emission_boundary": "model_budget",
             "net_emission": s.get("net_co2_kt"),
         })
     return pd.DataFrame(rows)
@@ -900,6 +999,8 @@ def _frontend_component_rows(results, meta, by_province=False):
         beta_af = 0.55
         beta_ee = 1.0
 
+    cfg_effective = results.get("effective_config", {})
+    factors = cfg_effective.get("fuel_specific_carbon")
     cap, prov, _ = _plant_meta_maps(meta)
     arm = province_arm(results)
     arm_map = {}
@@ -921,7 +1022,15 @@ def _frontend_component_rows(results, meta, by_province=False):
             uaf = _num(_plant_value(pdata, "uaf", yr))
             uee = _num(_plant_value(pdata, "uee", yr))
 
-            if u > 1e-9:
+            if factors and u > 1e-9:
+                coal = cfg_effective["coal_ef_tco2_per_tce"]
+                biomass = _num(_plant_value(pdata, "af_bio_ktce", yr))
+                rdf = _num(_plant_value(pdata, "af_waste_ktce", yr))
+                af_reduction = coal * (factors["beta_bio"] * biomass + factors["beta_rdf"] * rdf)
+                after_ee = fuel_after + af_reduction
+                fuel_no_af_ee = after_ee / (1 - uee / u)
+                ee_reduction = fuel_no_af_ee - after_ee
+            elif u > 1e-9:
                 af_intensity = uaf / u
                 ee_intensity = uee / u
                 denom = 1.0 - beta_af * af_intensity - beta_ee * ee_intensity
@@ -948,6 +1057,7 @@ def _frontend_component_rows(results, meta, by_province=False):
                 "arm_process_reduction_proxy_kt": 0.0,
                 "gross_direct_emission_kt": 0.0,
                 "commercial_ccs_capture_kt": 0.0,
+                "net_direct_model_kt": 0.0,
                 "observed_pilot_capture_kt": 0.0,
             })
             row["fuel_emission_without_af_ee_kt"] += fuel_no_af_ee
@@ -956,6 +1066,10 @@ def _frontend_component_rows(results, meta, by_province=False):
             row["ee_fuel_reduction_proxy_kt"] += ee_reduction
             row["arm_process_reduction_proxy_kt"] += arm_reduction
             row["gross_direct_emission_kt"] += fuel_after + process_after
+            row["net_direct_model_kt"] += _num(_plant_value(
+                pdata, "co2_net_commercial", yr, _plant_value(pdata, "co2_net", yr)))
+            for k, v in _plant_capture(pdata, yr).items():
+                row[k] = row.get(k, 0.) + v
             row["commercial_ccs_capture_kt"] += commercial_capture
             row["observed_pilot_capture_kt"] += observed_capture
 
@@ -965,28 +1079,38 @@ def _frontend_component_rows(results, meta, by_province=False):
     bau_by_year = cumulative.get("bau_by_year_kt", {}) or {}
     for (province, yr), row in rows_by_key.items():
         no_lcc_proxy = row["fuel_emission_without_af_ee_kt"] + row["process_emission_without_arm_kt"]
-        if by_province:
-            baseline_proxy = no_lcc_proxy
-            lcc_proxy = np.nan
-        else:
-            baseline_proxy = _num(bau_by_year.get(str(yr), bau_by_year.get(yr, np.nan)), np.nan)
-            if np.isnan(baseline_proxy):
-                baseline_proxy = no_lcc_proxy
-            lcc_proxy = max(baseline_proxy - no_lcc_proxy, 0.0)
-        total_capture = row["commercial_ccs_capture_kt"] + row["observed_pilot_capture_kt"]
-        net = row["gross_direct_emission_kt"] - total_capture
+        # Exact additive decomposition of Q0*e0 - Q1*e1. Separate a
+        # clinker-ratio change at fixed BAU intensity, a dispatch/mix shift at
+        # baseline output and their signed cross term. No province-level BAU
+        # quantity is identified by the national clinker-ratio assumption.
+        baseline_proxy = no_lcc_proxy
+        lcc = mix = interaction = np.nan
+        if not by_province and yr in nat.index:
+            bau = _num(_period_dict(bau_by_year, yr, None), np.nan)
+            q0 = nat.loc[yr, "cement_demand_mt"] * 1000. * _num(nat.loc[yr, "baseline_clinker_ratio"])
+            q1 = nat.loc[yr, "clinker_production_kt"]
+            if np.isfinite(bau) and q0 > 0. and q1 > 0.:
+                baseline_proxy = bau
+                e0, e1 = bau / q0, no_lcc_proxy / q1
+                lcc = (q0 - q1) * e0
+                mix = q0 * (e0 - e1)
+                interaction = (q0 - q1) * (e1 - e0)
+        net = row.pop("net_direct_model_kt")
+        front = (row["af_fuel_reduction_proxy_kt"] + row["ee_fuel_reduction_proxy_kt"]
+                 + row["arm_process_reduction_proxy_kt"] + _num(lcc))
         row.update({
             "baseline_emission_proxy_kt": baseline_proxy,
-            "lcc_demand_clinker_reduction_proxy_kt": lcc_proxy,
-            "front_end_reduction_proxy_kt": (
-                _num(row["af_fuel_reduction_proxy_kt"])
-                + _num(row["ee_fuel_reduction_proxy_kt"])
-                + _num(row["arm_process_reduction_proxy_kt"])
-                + (0.0 if np.isnan(_num(lcc_proxy, np.nan)) else _num(lcc_proxy))
-            ),
-            "total_ccs_capture_kt": total_capture,
+            "lcc_demand_clinker_reduction_proxy_kt": lcc,
+            "fleet_dispatch_mix_kt": mix,
+            "clinker_mix_interaction_kt": interaction,
+            "front_end_reduction_proxy_kt": front,
+            "total_ccs_capture_kt": row["physical_captured_co2_kt"],
             "net_emission_kt": net,
-            "note": "Front-end components are model-consistent proxies; AF/EE/ARM are reconstructed from solved emissions equations, LCC is a national BAU-to-no-LCC residual proxy.",
+            "direct_balance_gap_kt": baseline_proxy - front - _num(mix) - _num(interaction)
+                                     - row["credited_storage_kt"] - net,
+            "note": ("Signed decomposition at fixed reference intensity. Fleet/dispatch mix and "
+                     "interaction are separate. Provincial totals condition on actual clinker. "
+                     "Only credited storage reduces net direct emissions. Pilots are scale indicators."),
         })
         rows.append(row)
     df = pd.DataFrame(rows)
@@ -1162,12 +1286,12 @@ def plant_role_classification(results, meta):
             gross = _num(_plant_value(pdata, "co2_gross", yr))
             commercial_capture = _num(_plant_value(pdata, "captured_commercial", yr))
             observed_capture = _num(_plant_value(pdata, "captured_observed_pilot", yr))
-            captured = commercial_capture + observed_capture
+            captured = _plant_capture(pdata, yr)["physical_captured_co2_kt"]
             residual = _num(_plant_value(pdata, "co2_net", yr))
             k_ccs = _num(_plant_value(pdata, "k_ccs", yr))
             ccs_installed = int(round(_num(_plant_value(pdata, "z", yr))))
             ccs_capture_share = commercial_capture / gross if gross > 1e-9 else 0.0
-            capture_share_total = captured / gross if gross > 1e-9 else 0.0
+            capture_share_total = ccs_capture_share
             arm_vals = arm_map.get((str(province), yr), {})
             nat_vals = nat_map.get(yr, {})
             arm_realized = _num(arm_vals.get("arm_realized"))
@@ -1301,7 +1425,12 @@ def plant_role_transition(results, meta):
         )
         physically_available_2060 = bool(_num(terminal_row.get("operating")) >= 0.5)
 
-        if productive_2060:
+        event = _availability_event(results, pid)
+        observed_node = next((year for year in YEARS if year > BASE_YEAR and event
+                              and year >= int(event["confirmed_unavailable_by"][:4])), None)
+        if observed_node is not None and physical_exit_year == observed_node:
+            capacity_status = event["reason"]
+        elif productive_2060:
             capacity_status = (
                 "long_term_production_renewed"
                 if renewal_years
@@ -1359,6 +1488,8 @@ def plant_role_transition(results, meta):
             "natural_retirement_year": natural_retirement_year,
             "first_forced_retirement_period": forced_retirement_period,
             "physical_exit_year": physical_exit_year,
+            "exit_category": (_plant_value(plant_result, "exit_category", int(physical_exit_year), None)
+                              if pd.notna(physical_exit_year) else None),
             "same_site_renewal_year": renewal_year,
             "years_early_vs_natural_retirement": years_early_vs_natural,
             "remaining_original_life_at_first_ccs": remaining_original_life_at_ccs,
@@ -1516,7 +1647,11 @@ def scenario_summary(results, scenario):
         "final_year": final.get("year"),
         "final_net_co2_kt": final.get("net_co2_kt"),
         "final_gross_co2_kt": final.get("gross_co2_kt"),
-        "final_capture_kt": final.get("captured_co2_kt"),
+        "final_capture_kt": final.get("physical_captured_co2_kt"),
+        "final_credited_storage_kt": final.get("credited_storage_kt"),
+        "final_budget_co2_kt": final.get("budget_co2_kt"),
+        "cumulative_binding": cumulative.get("cumulative_binding"),
+        "terminal_2060_binding": cumulative.get("terminal_2060_binding"),
         "final_af_rate": final.get("national_af_rate"),
         "final_arm_rate": final.get("avg_arm_realized"),
         "final_clinker_ratio": final.get("effective_clinker_ratio"),
@@ -1558,13 +1693,18 @@ def solver_diagnostics(results, scenario):
 
 
 def build_tables(results, scenario, meta=None):
-    """Build V3-style tables from compact V4 JSON."""
+    """Build V3-style tables from compact V5 JSON."""
     if not has_incumbent_solution(results):
         return {
             "scenario_summary": scenario_summary(results, scenario),
             "solver_diagnostics": solver_diagnostics(results, scenario),
         }
-    meta = _load_plant_metadata() if meta is None else meta
+    if meta is None:
+        meta = _solved_metadata(results)
+        if results.get("effective_config", {}).get("turnover_anchor_sha256"):
+            solved_ids = {str(i) for i in results["plants"]}
+            if set(meta["plant_id"]) != solved_ids or meta["plant_id"].duplicated().any():
+                raise ValueError(f"Selected fleet does not match solved plant IDs: {PLANT_DATA_PATH}")
     cap, prov, _ = _plant_meta_maps(meta)
     return {
         "national_summary": national_summary(results),
@@ -1584,8 +1724,21 @@ def build_tables(results, scenario, meta=None):
         "storage_utilization": storage_utilization(results),
         "ccs_learning": ccs_learning(results),
         "costs": costs(results),
+        "fuel_cost_ledger": pd.DataFrame([
+            {"period": year, **row}
+            for year, row in _year_rows(results.get("cost_ledger", {}).get("periods"))
+        ]) if results.get("cost_ledger") else None,
+        "exit_transitions": pd.DataFrame([
+            {"period": year, "exit_category": category, **values}
+            for year, exits in _year_rows(results.get("exit_accounting", {}).get("by_transition_year"))
+            for category, values in exits.items()
+        ]) if results.get("exit_accounting") else None,
         "af_plant_shares": af_plant_shares(results, meta),
         "af_resource_utilization": af_resource_utilization(results),
+        "af_national_resource_utilization": pd.DataFrame([
+            {"period": year, **row}
+            for year, row in _year_rows(results.get("af_national_resource_utilization"))
+        ]) if results.get("af_national_resource_utilization") else None,
         "novel_lcc_realization": novel_lcc_realization(results),
         "province_arm": province_arm(results),
         "observed_initial_ccs_projects": observed_initial_ccs_projects(results),
@@ -1639,7 +1792,8 @@ def _summary_json(results, scenario):
         "status": results.get("status"),
         "solver": results.get("solver", {}),
         "model_structure": {
-            "version": "v4",
+            "version": "v5",
+            "accounting_version": results.get("accounting_version"),
             "demand_scenario": results.get("demand_scenario"),
             "emission_target_mode": results.get("emission_target_mode"),
             "cost_boundary": results.get("cost_boundary"),
@@ -1680,6 +1834,8 @@ def save_scenario_outputs(results, output_dir, scenario, prefix="full"):
     data_dir.mkdir(parents=True, exist_ok=True)
     summary_dir.mkdir(parents=True, exist_ok=True)
 
+    tables = build_tables(results, scenario)
+
     # Avoid mixing stale tables from a previous solved run with a current
     # time-limit/no-incumbent diagnostic package.
     for old_csv in data_dir.glob("*.csv"):
@@ -1687,7 +1843,6 @@ def save_scenario_outputs(results, output_dir, scenario, prefix="full"):
     for old_csv in sc_dir.glob(f"{prefix}_*.csv"):
         old_csv.unlink()
 
-    tables = build_tables(results, scenario)
     table_paths = {}
     for key, df in tables.items():
         if df is None:
@@ -1710,15 +1865,21 @@ def save_scenario_outputs(results, output_dir, scenario, prefix="full"):
 
     manifest = {
         "scenario": scenario,
-        "model_version": "v4",
+        "model_version": "v5",
+        "accounting_version": results.get("accounting_version"),
         "created_at": datetime.now().isoformat(timespec="seconds"),
         "source_json": f"../{scenario}_results.json",
         "summary": "summary/summary.json",
         "tables": table_paths,
         "legacy_prefix": prefix,
+        "plant_metadata": "embedded" if "plant_metadata" in results else str(PLANT_DATA_PATH),
         "notes": [
-            "Tables are derived from compact V4 result JSON; no model logic is changed.",
+            "Tables are derived from compact V5 result JSON; no model logic is changed.",
             "Costs are kCNY unless field names explicitly say CNY.",
+            "In these tables generic captured quantities are physical. Commercial legacy fields "
+            "named captured_commercial are fossil/process only. Capture shares use fossil/process "
+            "capture over gross direct emissions. Pilots are scale indicators outside the carbon budget.",
+            "Budgeted utility CO2 is zero when excluded. Missing broader inventories are blank.",
             "CO2 quantities are kt unless field names explicitly say Mt.",
             "Plant capacity fields retain explicit t/day or annual kt/year suffixes.",
             "Plant-role tables are heuristic diagnostics; they do not implement the final backbone rule and their front_end_index is not a raw resource-endowment index.",
@@ -1730,7 +1891,7 @@ def save_scenario_outputs(results, output_dir, scenario, prefix="full"):
 
 
 def save_all_csvs(results_dir, output_dir=None):
-    """Load all available compact V4 JSON files and save comprehensive CSV packages."""
+    """Load all available compact V5 JSON files and save comprehensive CSV packages."""
     results_dir = Path(results_dir)
     output_dir = Path(output_dir or results_dir)
     valid = {s: r for s, r in load_all_results(results_dir).items() if r is not None}
@@ -1746,7 +1907,6 @@ def save_all_csvs(results_dir, output_dir=None):
     summaries = []
     annual = []
     role_rows = []
-    meta = _load_plant_metadata()
     for scenario, results in valid.items():
         ssum = scenario_summary(results, scenario)
         if not ssum.empty:
@@ -1758,12 +1918,13 @@ def save_all_csvs(results_dir, output_dir=None):
         if not nat.empty:
             keep = [
                 "year", "gross_co2_kt", "net_co2_kt", "captured_co2_kt",
+                "physical_captured_co2_kt", "credited_storage_kt", "budget_co2_kt",
                 "commercial_captured_co2_kt", "national_af_rate", "avg_arm_realized",
                 "effective_clinker_ratio", "ee_rate", "n_plants_ccs_active",
                 "ccs_design_capacity_kt", "cement_demand_mt",
             ]
             annual.append(nat[[c for c in keep if c in nat.columns]].assign(scenario=scenario))
-        role = role_summary_by_period(results, meta)
+        role = role_summary_by_period(results, _solved_metadata(results))
         if not role.empty:
             role_rows.append(role.assign(scenario=scenario))
 
@@ -1801,7 +1962,7 @@ def save_all_csvs(results_dir, output_dir=None):
         with open(cross_dir / "README.md", "w", encoding="utf-8") as f:
             f.write(
                 "# Cross-scenario outputs\n\n"
-                "These tables are derived from per-scenario compact V4 JSON files. "
+                "These tables are derived from per-scenario compact V5 JSON files. "
                 "They are intended for the paper storyline: comparing policy settings, "
                 "technology portfolios, residual emissions, CCS burden, and plant-role "
                 "composition across scenarios.\n"

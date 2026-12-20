@@ -56,7 +56,7 @@ sys.path.insert(0, str(PROJECT_ROOT / "v5" / "model"))
 from src_v5 import config_v5 as cfg                                  # noqa: E402
 from src_v5 import data_loader_v5 as dl                              # noqa: E402
 
-V5_DATA = PROJECT_ROOT / "v5" / "data"
+V5_DATA = cfg.V5_DATA
 DEFAULT_NODE_OUT = V5_DATA / "demand_market_nodes.csv"
 DEFAULT_ARC_OUT = V5_DATA / "demand_market_arcs.csv"
 
@@ -477,11 +477,14 @@ def main():
     for i in range(len(plant_ids)):
         eligible = [y for y in cfg.T_LIST if y > expiry[i]]
         first_renew_year[i] = eligible[0] if eligible else None
+    stopped = {i: int(e["confirmed_unavailable_by"][:4]) for i, e in dl.load_line_availability(plants).items()}
     avail = np.zeros((len(plant_ids), len(cfg.T_LIST)))
     for t, year in enumerate(cfg.T_LIST):
         for i in range(len(plant_ids)):
             if t == 0:
                 avail[i, t] = 1.0
+            elif year >= stopped.get(int(plant_ids[i]), float("inf")):
+                continue
             elif expiry[i] >= year:
                 avail[i, t] = 1.0
             elif (max_renewals >= 1 and capacity_td[i] >= min_renew_td

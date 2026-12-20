@@ -1,18 +1,19 @@
 cff-version: 1.2.0
-message: "Please cite this versioned software release and the associated article when available."
+message: "Please cite the associated study and record the exact Git commit used."
 type: software
-title: "Capacity turnover, plant-level resources and CCS planning in China's cement sector: code"
+title: "Avoiding Configuration Lock-in in China’s Contracting Cement Sector: Joint Optimization of Capacity Turnover, Alternative Fuels, and Carbon Capture"
 authors:
   - name: "LevenkinY"
     website: "https://github.com/LevenkinY"
 repository-code: "https://github.com/LevenkinY/cement-turnover-ccs"
 url: "https://github.com/LevenkinY/cement-turnover-ccs/releases/tag/v1.0.0"
 version: "1.0.0"
-date-released: "2026-08-31"
+date-released: "2026-12-20"
 license: MIT
 keywords:
   - cement
-  - carbon capture and storage
   - capacity turnover
-  - carbon lock-in
-  - mixed-integer optimization
+  - alternative fuels
+  - carbon capture and storage
+  - spatial optimization
+  - configuration lock-in

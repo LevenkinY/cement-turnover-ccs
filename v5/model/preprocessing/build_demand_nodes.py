@@ -37,9 +37,10 @@ from shapely.validation import make_valid
 from shapely.strtree import STRtree
 import json
 
-PROJECT_ROOT = Path(__file__).resolve().parents[3]
-V5_DATA = PROJECT_ROOT / "v5" / "data"
-DATA_RAW = PROJECT_ROOT / "data" / "raw"
+import sys
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from src_v5.config_v5 import DATA_RAW, V5_DATA
 
 POP_TIF = DATA_RAW / "population" / "chn_pd_2020_1km_UNadj.tif"
 PROVINCE_GEOJSON = DATA_RAW / "geography" / "中华人民共和国.geojson"

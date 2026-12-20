@@ -9,16 +9,33 @@ Flat parameter structure. P0 changes landed here (see `v5/README.md` and
        days_per_year unified to 310, early-retirement cost re-based to physical resource cost
 """
 
+import json
+from math import isfinite
+from os import getenv
 from pathlib import Path
+from src_v5.fleet_inputs import WORKING_FLEET_NAME
 
 PROJECT_ROOT = Path(__file__).resolve().parents[3]
-# v5 working root. Inputs that v5 derives itself (not shared with v4) live here;
-# shared, code-read input tables stay in data/model_input and are referenced by path
-# (see v5/data/README.md for the index).
+# v5 uses a versioned working fleet. "submitted" selects the archived input layout.
 V5_ROOT = PROJECT_ROOT / "v5"
-V5_DATA = V5_ROOT / "data"
+_fleet_revision_dir = getenv("CEMENT_FLEET_REVISION_DIR", "").strip()
+if _fleet_revision_dir == "submitted":
+    FLEET_REVISION_DIR = None
+elif _fleet_revision_dir:
+    FLEET_REVISION_DIR = Path(_fleet_revision_dir).expanduser().resolve()
+else:
+    FLEET_REVISION_DIR = V5_ROOT / "data" / "fleet_revisions" / WORKING_FLEET_NAME
+V5_DATA = FLEET_REVISION_DIR if FLEET_REVISION_DIR is not None else V5_ROOT / "data"
 V5_RESULTS = V5_ROOT / "results"
-DATA_INPUT = PROJECT_ROOT / "data" / "model_input"
+if FLEET_REVISION_DIR is not None:
+    V5_RESULTS = V5_RESULTS / f"fleet_{FLEET_REVISION_DIR.name}"
+DATA_INPUT = (
+    FLEET_REVISION_DIR / "model_input"
+    if FLEET_REVISION_DIR is not None
+    else PROJECT_ROOT / "data" / "model_input"
+)
+if FLEET_REVISION_DIR is not None and not DATA_INPUT.is_dir():
+    raise FileNotFoundError(f"CEMENT_FLEET_REVISION_DIR lacks model_input: {FLEET_REVISION_DIR}")
 DATA_RAW = PROJECT_ROOT / "data" / "raw"
 # v5-specific derived input: overlap- and area-corrected AF accessibility (P0-2)
 AF_ACCESS_CORRECTED_CSV = V5_DATA / "plant_af_access_corrected.csv"
@@ -108,6 +125,16 @@ AF_TECHNICAL_TSR_CEILING = 0.60
 # within the province (the S3 counterfactual limit). Sensitivity 1.0 / 2.0 / 4.0.
 AF_ACCESS_ALLOCATION_HEADROOM = 2.0
 
+# 2026-12-09 author decision: the per-line accessibility-share cap (layer 2) is
+# REMOVED for the decision horizon. Under cell matching the fuel flows are already
+# bounded by per-cell supply conservation, the 50 km arc set and the province pool,
+# so the legacy entitlement share must not additionally cap a line -- otherwise the
+# endogenous matching could only reduce a line's fuel, never exceed its old share.
+# t = 0 keeps the cap: the 2025 anchor is an observation and its bio/waste split is
+# fixed from the base-year caps in final_builder._af_constraints.
+# Consequence: the kappa = 1/2/4 sensitivity is no longer meaningful for 2030-2060.
+AF_LINE_SHARE_CAP_FUTURE = False
+
 # ── AF national expansion rate (P0-2) ──────────────────────────────────
 # Per-period cap on the GROWTH of national AF energy in ABSOLUTE terms, expressed
 # as a fraction of the SAME period's national kiln heat demand:
@@ -161,23 +188,20 @@ BETA_AF = 0.55
 AF_BIOGENIC_CO2_PER_TCE = 0.0
 
 # ── CCS parameters (migrated from v3 src/config.py) ────────────────────
-# Source: Mao et al. (2025) Earth's Future Table 3; Dong et al. (2025) LCA;
-#         CBMA 2023; GCCSI 2025. Mao reports 451.3 CNY/t cement capture
-#         investment and 244.8 CNY/t cement O&M. The normalized reference-
-#         plant values below use clinker/cement=0.74, direct emissions=0.825
-#         tCO2/t clinker and capture efficiency=0.90:
-#         451.3/(0.74*0.825)=739; 244.8/(0.74*0.825*0.90)=445.
+# Paper base costs are calibrated at 90% load, 25 years and 5% discount.
+# Older fleets use the Mao et al. (2025) Table 3 conversion, with all O&M
+# on physical tonnes. See parameters/parameter_terminal_service_20261203.md §4.
+_legacy_fleet = FLEET_REVISION_DIR is None or V5_DATA.name.startswith(("202611", "20261201_"))
+REVIEWED_CELL_FLEET = FLEET_REVISION_DIR is not None and V5_DATA.name in {
+    WORKING_FLEET_NAME + suffix for suffix in
+    ("", "_exclude_1606", "_wastegrid", "_wastegrid_exclude_1606")
+}
 CCS_PARAMS = {
     # Capture
     'capture_efficiency': 0.90,     # 捕集效率 (Mao et al. 2025 Table 3)
-    # Mao et al. (2025) Table 3: 451.3 CNY/t cement (one-off capex) and 244.8 CNY/t cement
-    # (annual O&M). Mao Eq. 4/17/18 confirm the one-off/annual split. Both must use the SAME
-    # normalisation denominator: 0.74 clinker/cement x 0.825 tCO2/t clinker x 0.90 capture rate
-    # = 0.54945 tCO2/t cement. 451.3/0.54945 = 821.4; 244.8/0.54945 = 445.5.
-    # The former 739 omitted the /0.90 (dimension error, 11% understatement).
-    # Implied capture LCOC = 821.4 x 0.0593 + 445.5 = 494 CNY/tCO2.
-    'capture_investment': 821.4,    # CNY/(tCO2·yr)
-    'capture_om': 445.5,            # CNY/tCO2
+    'capture_investment': 821.4 if _legacy_fleet else 1500.0,  # CNY per added tCO2/yr
+    'capture_fixed_om': 0.0 if _legacy_fleet else 60.0,        # CNY per installed tCO2/yr per year
+    'capture_om': 445.5 if _legacy_fleet else 325.0,           # CNY per physical tonne handled
     # P1-5: minimum capture-train design size. 30 ktCO2/yr let the model report
     # three commercial CCS units of ~33 kt/yr in 2035, which is MIP noise, not a
     # decision. 100 ktCO2/yr is supported four ways: it is IEAGHG/Element Energy
@@ -196,7 +220,7 @@ CCS_PARAMS = {
     'pipeline_investment': 0.26,   # CNY/(tCO2·km) — Dong et al. 2025 全生命周期成本
     'pipeline_om': 0.00,
     'max_distance': 500,           # km — Mao et al. 2025
-    # Compatibility mirror of the active route cap. Candidate construction is
+    # Compatibility mirror of the compact component. Candidate construction is
     # governed by the explicit constants below (3/type + 2 high-capacity;
     # deduplicated union capped at 8).
     'nearest_storages': 8,
@@ -242,29 +266,19 @@ EOR_REVENUE_REFERENCE = 80          # CNY/tCO2 — project-case conservative cal
 # original justification ("keeps endogenous learning tied to used capacity") died
 # when CCS_LEARNING_CURVE was removed in P0-1. The constraint is retained on
 # different grounds -- an installed train should not be left idle (the same logic
-# as the kiln's own MIN_OPERATING_UTILIZATION = 0.30), and together with
-# CCS_MIN_OPERATING_YEARS = 15 it is part of the lock-in mechanism the paper
-# studies. Unlike the removed capture-fraction ceiling, this one is active: in the
+# as the kiln's own MIN_OPERATING_UTILIZATION = 0.30). In the
 # 2026-09-11 solution 5 plant-periods sit exactly at 0.20.
 CCS_MIN_CAPTURE_LOAD = 0.20
 
-# Commercial CCS additions must remain in operation for at least 15 years.
-# This is aligned with the China cement retrofit screen in Mao et al. (2025),
-# which requires at least 15 years of remaining plant life and uses a 15-year
-# payback period. Commitments extending beyond the 2060 model horizon are
-# treated as continuing after 2060; the plant must remain active through 2060.
-CCS_MIN_OPERATING_YEARS = 15
+# Current paper fleet permits retirement after investment. Older input revisions
+# retain their original commitment. See parameters/parameter_af_ccs_20261203.md.
+CCS_MIN_OPERATING_YEARS = 15 if _legacy_fleet else 0
 CCS_TERMINAL_COMMITMENT_MODE = "continue_beyond_horizon"
 
-# Terminal-value sensitivity arm (R6, registered 2026-09-14; derivation and
-# guard rule: parameters/terminal_value_commitment_20260914.md). Central "none"
-# charges stock investments in full at the decision year (status quo). The arm
-# "annuity_consistent_guarded" charges only the within-horizon annuity share,
-# charge_factor(y, L) = A(min(L, 2061-y)) / A(L) with A(n) = sum_k (1+d)^-k,
-# and credits NO salvage for vintages whose in-horizon service window is
-# shorter than TERMINAL_VALUE_MIN_INHORIZON_SERVICE (the model's own 15-year
-# commitment caliber) -- this guard blocks near-free end-of-horizon investment.
-TERMINAL_VALUE_MODE = "none"  # options: none, annuity_consistent_guarded
+# The paper credits remaining service only on surviving hosts. The independent
+# 15-year guard applies only to the archived annuity_consistent_guarded arm.
+# See parameters/parameter_terminal_service_20261203.md.
+TERMINAL_VALUE_MODE = "none" if _legacy_fleet else "host_service"
 TERMINAL_VALUE_ASSET_LIVES = {"ccs": 25, "renewal": 40}  # years; AF excluded
 TERMINAL_VALUE_MIN_INHORIZON_SERVICE = 15
 
@@ -303,7 +317,7 @@ OFFSHORE_PARAMS = {
 #   3. Its original rationale is superseded. It was introduced as a staged
 #      design-scale / investment-scale PROXY under an earlier binary-installation
 #      formulation; the model now has k_ccs, priced ccs_new_design, the
-#      CCS_ROLLOUT_PARAMS size gate and a 15-year minimum operating commitment.
+#      CCS_ROLLOUT_PARAMS size gate and the configured operating commitment.
 # The removed values were 2025: 0.10, 2030: 0.25, 2035: 0.50, 2040: 0.75,
 # 2045: 0.90, 2050-2060: 0.95 (no source was ever recorded for them).
 
@@ -326,10 +340,8 @@ CCS_ROLLOUT_PARAMS = {
 # Three decline-speed scenarios replace the former single curve (CAPEX 1.00->0.75,
 # OM 1.00->0.80). 2060 factors are anchored on CBMA (2023) 表9: the central scenario
 # reproduces its midpoint trajectory (470->290 = 0.617); slow/fast bracket its
-# upper/lower bounds. Implied 2060 capture LCOC: 395 / 306 / 237 CNY/tCO2, spanning
-# CBMA's 2060 band of 150-430. The fast case's 2060 O&M (214 CNY/tCO2) sits on the
-# bottom-up physical floor (steam 3.3 GJ/tCO2 + 56 kWh/tCO2 + solvent/labour/maintenance
-# = 180-220), so it cannot go faster.
+# upper/lower bounds. At the reference scale and load the three 2060
+# capture costs are approximately 408 / 316 / 245 CNY/tCO2.
 # The single multiplier is applied to capture CAPEX, capture O&M, and the transport
 # and storage unit costs (Mao's alpha/beta are full-chain).
 # See v5/parameters/parameters0911.md §5.
@@ -348,8 +360,8 @@ CCS_COST_DECLINE_SCENARIOS = {
 # which implied b ~= 0.84 over the eligible size range. NETL QGESS Rev 4b gives b = 0.60
 # for the capture island equipment account; a 50/50 blend with near-proportional
 # BOP/EPC (b ~= 0.95) gives b ~= 0.79. Central b_capex = 0.80 (sensitivity 0.70/0.90).
-# O&M: variable O&M is linear in captured CO2, only the fixed share (22%) has scale
-# economies -> b_om = 0.22*0.60 + 0.78*1.00 ~= 0.90 (sensitivity 0.85/0.95).
+# Both O&M terms retain the calibrated plant multiplier (b_om=0.90).
+# Their respective activity bases are installed design and gross capture.
 # NOTE: a SMALLER b means STRONGER scale economies (specific cost ~ S^(b-1)).
 CCS_SIZE_SCALING = {
     "reference_design_kt": 1000.0,
@@ -399,15 +411,24 @@ INCLUDE_FULL_FUEL_COST_IN_OBJECTIVE = False
 INCLUDE_CARBON_COST_IN_OBJECTIVE = False
 
 # ── AF fuel price (CNY/tce) — v3 aligned trajectory ──────────────────
-# Coal enters the default objective only through AF substitution economics:
-# (AF_FUEL_PRICE[year] - COAL_PRICE_SCHEDULE[year]) × displaced coal.
-COAL_PRICE_SCHEDULE = {
+# Delivered AF price ratios are versioned in the fleet's af_delivery_settings.json.
+HISTORICAL_COAL_INDICES = {
     2025: 707, 2030: 760, 2035: 800, 2040: 850,
     2045: 900, 2050: 950, 2055: 1000, 2060: 1050,
 }
+# 2025 physical t at 5500 kcal/kg -> CNY/tce. Round only after rebasing.
+COAL_2025_TCE = 703 * 7000 / 5500
+COAL_PRICE_CASES = {
+    "constant": {y: round(COAL_2025_TCE) for y in T_LIST},
+    "rising": {y: round(COAL_2025_TCE * index / HISTORICAL_COAL_INDICES[2025])
+               for y, index in HISTORICAL_COAL_INDICES.items()},
+}
+COAL_PRICE_SCHEDULE = dict(COAL_PRICE_CASES["constant"] if REVIEWED_CELL_FLEET else HISTORICAL_COAL_INDICES)
+# Keep the future 50/50 reference haul fixed across geometry treatments.
+AF_REFERENCE_ROAD_KM_FUTURE = {"bio": 44.898395814, "wst": 43.118582548}
 COAL_PRICE = 1000.0  # CNY/tce legacy fallback if a year is absent
 
-# AF fuel price differential is set to ZERO (AF and coal at cost parity) — P0-2.
+# Historical calibration and legacy fleets use price parity (P0-2).
 # Evidence for parity: RMI (2022) p.22 the plant's own MSW treatment cost is
 # 130-200 CNY/t and "仅能勉强达到收支平衡点"; 水泥网 2025-08-12 (interview with
 # 王俊杰, 中科院工程热物理研究所) "单位热值替代燃料的价格与煤价相当，甚至还高于煤价，
@@ -464,7 +485,9 @@ INITIAL_AF_RATE = 0.05
 # the AF-only share is below the quoted total.
 # Sensitivity AF_INVESTMENT_CNY_PER_TCE: 121 / 790.48 / 1400 (no-prep / central /
 # full-prepare-incl-non-AF-scope).
-AF_INVESTMENT_CNY_PER_TCE = 790.48
+# Purchased finished AF excludes preparation facilities from incremental kiln CAPEX.
+# See parameter_revision_20261212.md. Retain the former value as a stress case.
+AF_INVESTMENT_CNY_PER_TCE = 400.0 if REVIEWED_CELL_FLEET else 790.48
 # AF handling O&M, per tce actually handled. Evidence range 42-305 CNY/tce
 # (RDF preparation 30-60 CNY/t fuel + electricity; IFC 2017 liquid-AF handling
 # Opex EUR 5-20/t fuel = 76-305 CNY/tce at 15 GJ/t). The central 40.0 sits at,
@@ -485,11 +508,17 @@ MSW_TCE_PER_KT = 0.12
 AF_BIOMASS_POOL_COLUMN = "bio_supply_ej_access_base"
 AF_WASTE_POOL_COLUMN = "residual_kt_access_base"
 AF_WASTE_POOL_HIGH_COLUMN = "residual_kt_access_high"
+# Default reference year of the waste (RDF) pool. A fleet revision may override it
+# with "waste_reference_year" in af_delivery_settings.json; the central W5 rosters
+# use 2020 (Huang et al. 2026 municipal-waste table), historical rosters stay on 2018
+# so earlier runs remain reproducible.
 AF_WASTE_REFERENCE_YEAR = 2018
 # 2025/2030 were 0.00, i.e. "no waste-based fuel before 2030", contradicting the
 # measured national TSR of ~5% in 2022/2023 (waste-dominated) and the 2025 policy
-# target of 10%. In v5 the absolute pace is carried by AF_EXPANSION_PP; this schedule
-# now only shapes the inter-provincial split between the biomass and waste channels.
+# target of 10%. 2026-12-09 correction: the deployment pace is carried by
+# AF_EXPANSION_FRACTION_OF_HEAT, but this schedule DOES scale the absolute pool
+# (waste: base + m*(high-base); biomass: full*m, about 3.33x from 2025 to 2050).
+# It is a resource-availability schedule, not only an inter-provincial split.
 AF_WASTE_ACCESS_MATURITY = {
     2025: 0.10,
     2030: 0.25,
@@ -509,6 +538,62 @@ AF_BIOMASS_ACCESS_MATURITY = {
     2050: 1.00,
     2055: 1.00,
     2060: 1.00,
+}
+
+# ── Dynamic biomass supply (2026-12-04, author decision: main scenario) ───────
+# W5 (Wang et al. 2023) is a 2018-based annual residue flow whose level and
+# spatial pattern were held fixed through 2060. Huang et al. (2026, Scientific
+# Data, doi:10.1038/s41597-026-07689-z) publish 1 km maps for 2020 and 2050. Only
+# the PROVINCE x CATEGORY growth ratio is taken from that dataset. The W5 level,
+# its 11% energy-utilisation filter and the 50% industry share are unchanged, so
+# the pool is NOT re-based onto the new dataset. Category weights are derived at
+# load time from the W5 provincial residue masses (af_biomass_supply.csv) valued
+# at the LHV below; that reproduces the W5 provincial energy base with an implied
+# utilisation factor of 0.099-0.112 (national 0.1075), i.e. W5 applies an
+# essentially uniform energy-utilisation share to mass x LHV. Cell-level 2050
+# ratios are deliberately not used: the published maps are random-forest
+# projections with 12-28% mean relative cell uncertainty.
+AF_BIOMASS_GROWTH_ENABLED = True
+AF_BIOMASS_GROWTH_BASE_YEAR = 2020
+AF_BIOMASS_GROWTH_HORIZON_YEAR = 2050      # 2055 and 2060 hold the 2050 level
+AF_BIOMASS_GROWTH_FIRST_MODEL_YEAR = 2030  # 2025 keeps the observed calibration
+# agri: Huang 2020 national heat/mass (10,670.5 PJ / 742.12 Mt); forest: the
+# 19,500 kJ/kg log and firewood LHV in the same dataset's forestry table.
+AF_BIOMASS_CATEGORY_LHV_GJ_PER_T = {"agri": 14.378437994763293, "forest": 19.5}
+# Used when a province has no 2020 value for a category in the new dataset.
+AF_BIOMASS_GROWTH_NATIONAL_RATIO = (1.564533, 1.969710)
+# (agricultural residues, forestry residues) 2050/2020 provincial heat ratios.
+AF_BIOMASS_GROWTH_2050_RATIO = {
+    "云南": (1.596610, 5.341308),  # Yunnan
+    "内蒙古": (1.900059, 1.735147),  # Inner Mongolia
+    "北京": (1.999567, 1.984725),  # Beijing
+    "吉林": (1.759305, 1.822904),  # Jilin
+    "四川": (1.708016, 1.299538),  # Sichuan
+    "天津": (1.397970, 1.984964),  # Tianjin
+    "宁夏": (1.403809, 1.969710),  # Ningxia, forestry 2020 = 0 -> national fallback
+    "安徽": (1.580894, 1.482721),  # Anhui
+    "山东": (1.649762, 1.545601),  # Shandong
+    "山西": (1.627910, 1.972420),  # Shanxi
+    "广东": (1.445907, 3.992121),  # Guangdong
+    "广西": (1.427904, 1.278154),  # Guangxi
+    "新疆": (1.588599, 2.287066),  # Xinjiang
+    "江苏": (1.561306, 1.983581),  # Jiangsu
+    "江西": (1.545759, 1.396919),  # Jiangxi
+    "河北": (1.476903, 1.831349),  # Hebei
+    "河南": (1.391385, 1.830115),  # Henan
+    "浙江": (1.462430, 0.986947),  # Zhejiang
+    "海南": (2.976260, 1.822958),  # Hainan
+    "湖北": (1.573825, 1.928015),  # Hubei
+    "湖南": (1.532712, 1.479778),  # Hunan
+    "甘肃": (1.535616, 1.607895),  # Gansu
+    "福建": (1.544381, 0.962576),  # Fujian
+    "西藏": (1.525192, 4.840330),  # Xizang (Tibet in the source table)
+    "贵州": (1.524088, 1.804857),  # Guizhou
+    "辽宁": (1.617039, 1.904182),  # Liaoning
+    "重庆": (1.459614, 1.885786),  # Chongqing
+    "陕西": (1.464182, 1.181131),  # Shaanxi
+    "青海": (1.513008, 1.291366),  # Qinghai
+    "黑龙江": (1.387124, 1.705562),  # Heilongjiang
 }
 
 # Plant catchment rasters overlap heavily in dense cement clusters. Treat raw
@@ -654,6 +739,20 @@ PLANNING_MODE = "joint"
 # 20,356,355.993467; 2025 876,709.568900.
 REFERENCE_CUMULATIVE_BAU_KT_YEAR = 20_358_132.483207
 REFERENCE_2025_DIRECT_EMISSIONS_KT = 876_786.078938
+if FLEET_REVISION_DIR is not None:
+    _reference_path = FLEET_REVISION_DIR / "fleet_reference_bau.json"
+    _reference = json.loads(_reference_path.read_text(encoding="utf-8"))
+    if _reference["reference_case"] != "d_medium_no_new_mitigation":
+        raise ValueError(f"Invalid fleet reference case in {_reference_path}")
+    REFERENCE_CUMULATIVE_BAU_KT_YEAR = float(_reference["cumulative_bau_kt_co2"])
+    REFERENCE_2025_DIRECT_EMISSIONS_KT = float(
+        _reference["baseyear_direct_emissions_kt_co2_per_year"]
+    )
+    if not all(
+        isfinite(value) and value > 0
+        for value in (REFERENCE_CUMULATIVE_BAU_KT_YEAR, REFERENCE_2025_DIRECT_EMISSIONS_KT)
+    ):
+        raise ValueError(f"Invalid fleet reference emissions in {_reference_path}")
 CARBON_BUDGET_CASE = "B40"
 CARBON_BUDGET_CASES = {
     "B30": {
@@ -664,6 +763,11 @@ CARBON_BUDGET_CASES = {
     "B40": {
         "reference_reduction": 0.40,
         "cumulative_budget_kt_year": REFERENCE_CUMULATIVE_BAU_KT_YEAR * 0.60,
+        "terminal_2060_cap_kt": REFERENCE_2025_DIRECT_EMISSIONS_KT * 0.10,
+    },
+    "B40_CUM70": {
+        "reference_reduction": 0.30,
+        "cumulative_budget_kt_year": REFERENCE_CUMULATIVE_BAU_KT_YEAR * 0.70,
         "terminal_2060_cap_kt": REFERENCE_2025_DIRECT_EMISSIONS_KT * 0.10,
     },
     "B50": {
@@ -727,15 +831,7 @@ SAME_SITE_RENEWAL_COST_CNY_PER_T_ANNUAL_CAPACITY = 400.0
 SAME_SITE_RENEWAL_WINDOW = "first_after_expiry"   # | "any_after_expiry" (withdrawn)
 SAME_SITE_RENEWAL_MAX_COUNT = 1                    # renewals per line over the horizon
 
-# ── End-of-horizon robustness (2026-09-13) ────────────────────────────
-# No terminal value is assigned to any asset, and the CCS minimum-operating
-# commitment is enforced only inside the horizon. This is a CONVENTION, not an
-# established direction of bias: assets built near 2060 are charged in full while
-# their service is truncated (over-costing late investment), but the absence of any
-# salvage value also removes the incentive to build late (under-costing the option
-# to wait), and post-2060 commitments are simply unmodelled. The net sign is not
-# asserted. To make the exposure measurable rather than argued, the results report
-# the discounted spend on assets whose service is truncated inside this window.
+# Gross discounted investment diagnostic, independent of terminal credits.
 TERMINAL_TRUNCATION_WINDOW_YEARS = 20
 
 # P0-3 (2026-09-11; justification revised 2026-09-12 after the GPT utilization
@@ -876,11 +972,17 @@ CAPACITY_T_DAY_TO_KT_YR = DAYS_PER_YEAR / 1000.0
 # were re-based to the re-anchored factors on 2026-09-12 -- see
 # v5/parameters/fuel_ef_reanchor_20260912.md. Uniform scaling preserves the
 # class structure and every plant's relative fuel intensity.
-SOURCE_FUEL_EF_REANCHOR_SCALE = 0.89299372
+SOURCE_FUEL_EF_REANCHOR_SCALE = (
+    float(_reference.get("fuel_ef_reanchor_scale", 0.89299372))
+    if FLEET_REVISION_DIR is not None else 0.89299372
+)
+if not isfinite(SOURCE_FUEL_EF_REANCHOR_SCALE) or SOURCE_FUEL_EF_REANCHOR_SCALE <= 0:
+    raise ValueError("Invalid fuel thermal-intensity calibration scale")
 
 # ── Source-sink matching ─────────────────────────────────────────────────
 TRANSPORT_MAX_KM = 500.0
-NEAREST_SINKS_PER_PLANT = 8
+NEAREST_SINKS_PER_PLANT = 8  # compact component only
+EXTRA_DSA_BY_COST = 20 if REVIEWED_CELL_FLEET else 0
 NEAREST_SINKS_PER_TYPE = 3
 HIGH_CAPACITY_SINKS_PER_PLANT = 2
 STORAGE_MT_TO_KT = 1000.0

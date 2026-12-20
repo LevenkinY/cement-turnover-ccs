@@ -9,18 +9,21 @@ the model's original cost units.
 
 from __future__ import annotations
 
+import gzip
 import hashlib
 import json
 import math
 from pathlib import Path
 
-from pyomo.environ import Constraint, Expression, Objective, maximize, minimize
+from pyomo.environ import Binary, Constraint, ConstraintList, Expression, NonNegativeReals, Objective, Var, maximize, minimize
 
 from src_v5.counterfactual import (
     CapacityPathError,
     extract_capacity_turnover_path,
     validate_reference_incumbent,
 )
+from src_v5.provenance import fingerprint
+from src_v5.fleet_inputs import CELL_MATCH
 
 
 class NearOptimalIdentityError(ValueError):
@@ -33,8 +36,8 @@ def _load_results(path, label):
         raise NearOptimalIdentityError(f"{label} does not exist: {source_path}")
     raw = source_path.read_bytes()
     try:
-        results = json.loads(raw)
-    except json.JSONDecodeError as exc:
+        results = json.loads(gzip.decompress(raw) if source_path.suffix == ".gz" else raw)
+    except (ValueError, OSError, EOFError) as exc:
         raise NearOptimalIdentityError(f"{label} is not valid JSON: {source_path}") from exc
     try:
         validate_reference_incumbent(results)
@@ -67,6 +70,41 @@ def _finite_solver_value(results, key, label):
     return number
 
 
+def _same_cost_problem(reference, data, label):
+    """Reject a bound from a restricted path, another tariff, or another model."""
+    settings = reference.get("effective_config") or {}
+    if (reference.get("capacity_path_counterfactual", {}).get("enabled")
+            or reference.get("near_optimal_identity", {}).get("enabled")):
+        raise NearOptimalIdentityError(f"{label} must be an unrestricted joint cost solve")
+    for key in ("model_input_sha256", "model_code_sha256", "scenario_settings_sha256",
+                "turnover_anchor_sha256", "review_base_sha256"):
+        if key == "review_base_sha256" and key not in data:
+            continue
+        if not data.get(key) or settings.get(key) != data[key]:
+            raise NearOptimalIdentityError(f"{label} does not match {key}")
+    mode = data.get("_af_plant_access_mode")
+    if mode == "national" or data.get("review_base_sha256") or data.get("af_s1_match"):
+        if (settings.get("planning_mode") != "joint"
+                or reference.get("model_assumptions", {}).get("af_plant_access_mode") != mode):
+            raise NearOptimalIdentityError(f"{label} does not match the active fuel allocation")
+        contract = data.get("af_s1_match")
+        if mode == "national" and not contract:
+            raise NearOptimalIdentityError("National S4 needs an active S1 fuel contract")
+        accounting = reference.get("af_freight_accounting") or {}
+        if (fingerprint(settings.get("af_s1_match")) != fingerprint(contract)
+                or fingerprint(accounting.get("match")) != fingerprint(contract)):
+            raise NearOptimalIdentityError(f"{label} has a different S1 fuel contract")
+        if contract and (accounting.get("future_pricing") != "S1_national_mean_by_year_and_fuel"
+                         or accounting.get("geometry_sha256") != data.get("af_freight_sha256")
+                         or accounting.get("cells_sha256") != data.get("af_cells_sha256")):
+            raise NearOptimalIdentityError(f"{label} has a different S1 price or fuel geometry")
+    for key in ("total_cost_kCNY", "real_cost_kCNY"):
+        if key in reference:
+            cost = _finite_solver_value(reference, "objective_value", label)
+            if not math.isclose(float(reference[key]), cost, rel_tol=1e-9, abs_tol=1e-4):
+                raise NearOptimalIdentityError(f"{label} is not in economic objective units")
+
+
 def _binary_mip_start(results, v4_model):
     """Return a partial Gurobi start for the active scenario incumbent."""
 
@@ -93,6 +131,7 @@ def configure_near_optimal_identity(
     cost_tolerance,
     direction="closest",
     scope="full_path",
+    certified=False,
 ):
     """Attach the cost cap and identity objective to a built V4 model."""
 
@@ -148,8 +187,47 @@ def configure_near_optimal_identity(
         identity_results, v4_model.I, v4_model.years, include_utilization=False
     )
     reference_cost = _finite_solver_value(cost_results, "objective_value", "cost reference")
-    absolute_guard = max(1.0, abs(reference_cost) * 1e-9)
-    cost_cap = reference_cost * (1.0 + epsilon) + absolute_guard
+    reference_bound = None
+    data = getattr(v4_model, "data", {})
+    if certified or data.get("review_base_sha256") or data.get("af_s1_match"):
+        _same_cost_problem(cost_results, data, "cost reference")
+    if data.get("review_base_sha256"):
+        identity_cfg = identity_results.get("effective_config") or {}
+        for key in ("review_base_sha256", "turnover_anchor_sha256"):
+            if identity_cfg.get(key) != data.get(key):
+                raise NearOptimalIdentityError(f"identity reference does not match {key}")
+    if certified:
+        mode = data.get("_af_plant_access_mode")
+        real = (mode == "real_year_end_access" and data.get("af_release_policy") == CELL_MATCH
+                and data.get("review_base_sha256") and not data.get("af_s1_match"))
+        if direction != "farthest" or not (real or mode in {"strict", "national"}):
+            raise NearOptimalIdentityError("Use real S1, national S4 or strict S4 with farthest-path selection")
+        if identity_results.get("scenario") != active_scenario:
+            raise NearOptimalIdentityError("identity reference scenario differs from the active model")
+        _same_cost_problem(identity_results, data, "identity reference")
+        if data.get("af_release_policy") == CELL_MATCH:
+            for record in (cost_results, identity_results):
+                pricing = record.get("af_freight_accounting") or {}
+                if (pricing.get("cells_sha256") != data["af_cells_sha256"]
+                        or pricing.get("geometry_sha256") != data["af_freight_sha256"]
+                        or pricing.get("reference_road_km_future") != v4_model.config.AF_REFERENCE_ROAD_KM_FUTURE
+                        or (real and (pricing.get("allocation") != CELL_MATCH
+                                      or pricing.get("future_pricing") != "physical_haul"))):
+                    raise NearOptimalIdentityError("Reference does not share the same graph and future price anchor")
+        solver = cost_results["solver"]
+        status = str(solver.get("status", cost_results.get("status", ""))).lower().replace("_", "")
+        if status not in {"optimal", "feasible", "timelimit"} or solver.get("af_projection"):
+            raise NearOptimalIdentityError("Certification requires a valid unrestricted cost lower bound")
+        reference_bound = _finite_solver_value(cost_results, "objective_bound", "cost reference")
+        if not 0 < reference_bound <= reference_cost:
+            raise NearOptimalIdentityError("Certification needs a positive valid cost lower bound")
+        cost_cap = reference_bound * (1.0 + epsilon)
+        if reference_cost > cost_cap:
+            raise NearOptimalIdentityError("Cost incumbent is outside the certified cost envelope")
+        absolute_guard = 0.0
+    else:
+        absolute_guard = max(1.0, abs(reference_cost) * 1e-9)
+        cost_cap = reference_cost * (1.0 + epsilon) + absolute_guard
 
     m = v4_model.model
     m.near_optimal_cost_cap = Constraint(expr=m.total_cost.expr <= cost_cap)
@@ -161,12 +239,33 @@ def configure_near_optimal_identity(
         periods = [t for t in v4_model.T if t > 0]
         objective_units = "kt_capacity_year_symmetric_difference"
 
+    if certified:
+        from src_v5.rcr_settings import interchangeable_groups
+        groups = interchangeable_groups(v4_model.data, v4_model.config)
+    else:
+        groups = [(i,) for i in v4_model.I]
+    indices = [(g, t) for g, group in enumerate(groups) if len(group) > 1 for t in periods]
+    if indices:
+        m.identity_group_deviation = Var(indices, within=NonNegativeReals)
+        m.identity_group_sign = Var(indices, within=Binary)
+        m.identity_group_rows = ConstraintList()
     terms = []
-    for plant_id in v4_model.I:
+    for g, group in enumerate(groups):
         for period_idx in periods:
-            reference_y = reference_path[("y", plant_id, period_idx)]
-            mismatch = 1 - m.y[plant_id, period_idx] if reference_y else m.y[plant_id, period_idx]
-            weight = float(v4_model.cap[plant_id])
+            reference_count = sum(reference_path["y", i, period_idx] for i in group)
+            difference = sum(m.y[i, period_idx] for i in group) - reference_count
+            if len(group) == 1:
+                mismatch = -difference if reference_count else difference
+            else:
+                key = g, period_idx
+                mismatch = m.identity_group_deviation[key]
+                sign = m.identity_group_sign[key]
+                m.identity_group_rows.add(mismatch >= difference)
+                m.identity_group_rows.add(mismatch >= -difference)
+                m.identity_group_rows.add(mismatch <= difference + 2 * reference_count * (1 - sign))
+                remaining = len(group) - reference_count
+                m.identity_group_rows.add(mismatch <= -difference + 2 * remaining * sign)
+            weight = float(v4_model.cap[group[0]])
             if scope == "full_path":
                 weight *= float(v4_model.period_weight[v4_model.years[period_idx]])
             terms.append(weight * mismatch)
@@ -187,9 +286,18 @@ def configure_near_optimal_identity(
         "identity_variable": "y",
         "identity_metric": "capacity_weighted_symmetric_difference",
         "objective_units": objective_units,
-        "base_year_excluded": scope == "full_path",
+        "base_year_excluded": True,
         "cost_tolerance_fraction": epsilon,
         "reference_cost_kCNY": reference_cost,
+        "reference_bound_kCNY": reference_bound,
+        "certified_cost_envelope": certified,
+        "cost_cap_basis": "unrestricted_economic_lower_bound" if certified else "incumbent_with_guard",
+        "identity_bound_type": "upper" if direction == "farthest" else "lower",
+        "identity_objective_sense": "maximize" if direction == "farthest" else "minimize",
+        "economic_bound_scope": "identity_lock_only",
+        "grouped_identity": certified,
+        "identity_group_count": len(groups),
+        "interchangeable_kilns": [list(group) for group in groups if len(group) > 1],
         "cost_cap_kCNY": cost_cap,
         "absolute_cost_guard_kCNY": absolute_guard,
         "identity_reference_path": str(identity_path),
@@ -208,6 +316,9 @@ def configure_near_optimal_identity(
         "public": public,
         "direction": direction,
         "mip_start": _binary_mip_start(cost_results, v4_model),
+        "identity_groups": groups,
+        "reference_path": reference_path,
+        "periods": periods,
     }
 
 
@@ -226,7 +337,9 @@ def _solver_diagnostics(v4_model):
         ("Runtime", "runtime_s"),
     ):
         try:
-            diagnostics[key] = float(getattr(gm, attr))
+            number = float(getattr(gm, attr))
+            if math.isfinite(number):
+                diagnostics[key] = number
         except Exception:
             pass
     diagnostics["mip_start_values_applied"] = int(
@@ -259,7 +372,9 @@ def _fix_phase_one_binary_path(v4_model, phase_one_start):
 
     fixed = 0
     model = v4_model.model
-    for variable_name in ("y", "r", "z"):
+    for variable_name in ("y", "r", "z", "mix_bit", "send_eor"):
+        if not hasattr(model, variable_name):
+            continue
         component = getattr(model, variable_name)
         for index in component:
             indices = index if isinstance(index, tuple) else (index,)
@@ -277,6 +392,20 @@ def _fix_phase_one_binary_path(v4_model, phase_one_start):
             "phase-one binary-path fallback could not map any solver variables"
         )
     return fixed
+
+
+def _realized_distance(model, study):
+    """Reconstruct the metric from operating decisions, independently of the distance variables."""
+    realized = 0.
+    for group in study["identity_groups"]:
+        for t in study["periods"]:
+            count = sum(round(model._solution_value("y", i, t)) for i in group)
+            original = sum(study["reference_path"]["y", i, t] for i in group)
+            weight = model.cap[group[0]]
+            if study["public"]["scope"] == "full_path":
+                weight *= model.period_weight[model.years[t]]
+            realized += weight * abs(count - original)
+    return realized
 
 
 def solve_near_optimal_identity(
@@ -309,19 +438,28 @@ def solve_near_optimal_identity(
     if path_mip_gap is not None:
         path_options["MIPGap"] = float(path_mip_gap)
 
-    first = v4_model.solve(
+    v4_model.solve(
         solver=solver,
         options=path_options,
         mip_start=study.get("mip_start"),
     )
     phase_one = _solver_diagnostics(v4_model)
+    phase_one.update(objective_units=study["public"]["objective_units"],
+                     sense=study["public"]["identity_objective_sense"],
+                     bound_type=study["public"]["identity_bound_type"])
     if float(phase_one.get("solution_count", 0)) <= 0:
         raise NearOptimalIdentityError(
             "identity-extremum phase produced no feasible incumbent within the cost cap"
         )
 
-    identity_incumbent = float(phase_one["objective_value"])
+    identity_incumbent = _finite_solver_value({"solver": phase_one}, "objective_value", "identity phase")
     numerical_lock = max(1e-6, abs(identity_incumbent) * 1e-8)
+    if abs(_realized_distance(v4_model, study) - identity_incumbent) > numerical_lock:
+        raise NearOptimalIdentityError("Identity objective differs from realized capacity distance")
+    bound = phase_one.get("objective_bound")
+    sign = 1 if study["direction"] == "farthest" else -1
+    if bound is not None and sign * (bound - identity_incumbent) < -numerical_lock:
+        raise NearOptimalIdentityError("Identity phase returned a bound in the wrong direction")
     m = v4_model.model
     if study["direction"] == "closest":
         m.near_optimal_identity_lock = Constraint(
@@ -383,6 +521,22 @@ def solve_near_optimal_identity(
             )
 
     public = dict(study["public"])
+    if phase_two.get("tiebreak_retry"):
+        public["economic_bound_scope"] = "identity_lock_and_phase_one_binary_path"
+    phase_two.update(objective_units="kCNY", sense="minimize", bound_type="lower",
+                     bound_scope=public["economic_bound_scope"])
+    cost = _finite_solver_value({"solver": phase_two}, "objective_value", "economic phase")
+    allowed = public["cost_cap_kCNY"]
+    if cost > allowed + max(1e-6, abs(allowed) * 1e-10):
+        raise NearOptimalIdentityError("Final cost exceeds the near-optimal envelope")
+    if phase_two.get("objective_bound", cost) > cost + max(1e-6, abs(cost) * 1e-10):
+        raise NearOptimalIdentityError("Economic phase returned an invalid lower bound")
+    realized = _realized_distance(v4_model, study)
+    if sign * (realized - identity_incumbent) < -numerical_lock:
+        raise NearOptimalIdentityError("Realized distance violates the identity lock")
+    public["realized_identity_distance"] = realized
+    if public.get("grouped_identity"):
+        public["realized_grouped_distance"] = realized
     public.update(
         {
             "identity_phase_solver": phase_one,

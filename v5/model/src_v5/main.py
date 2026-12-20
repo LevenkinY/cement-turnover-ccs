@@ -5,6 +5,7 @@ Runs cement CCS optimization with v4 architecture.
 
 import argparse
 import json
+import tempfile
 import time
 import sys
 from pathlib import Path
@@ -12,7 +13,10 @@ from pathlib import Path
 # Ensure src_v5 is on path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from src_v5.provenance import validate_market_inputs, fingerprint, sha256
+from src_v5.model.high_utilization import (RCR_HIGH_UTILIZATION_THRESHOLD, RCR_HIGH_UTILIZATION_PEAK,
+                                           RCR_HIGH_UTILIZATION_SEGMENTS)
+from src_v5.provenance import validate_market_inputs, fingerprint, model_code_fingerprint
+from src_v5 import rcr_settings, revision_controls
 from src_v5 import config_v5 as _config_module
 from src_v5.config_v5 import config, RESULTS_DIR, SOLVER, SOLVER_OPTIONS, SOLVER_PROFILES
 from src_v5.data_loader_v5 import load_all
@@ -25,7 +29,7 @@ from src_v5.near_optimal_identity import (
     configure_near_optimal_identity,
     solve_near_optimal_identity,
 )
-from src_v5.model.final_builder import V4Model
+from src_v5.model.final_builder import V4Model, _highs_options
 from src_v5.results.extract import save_scenario_outputs
 
 
@@ -54,6 +58,8 @@ SAME_SITE_RENEWAL_WINDOW_DEFAULT = str(
 # The batch script avoids this by using one process per scenario; this makes the
 # in-process path safe too, so notebooks and tests cannot silently contaminate.
 _CONFIG_OVERRIDE_DEFAULTS = {
+    "COAL_PRICE_SCHEDULE": config.COAL_PRICE_SCHEDULE,
+    "AF_FUEL_PRICE": config.AF_FUEL_PRICE,
     "PLANT_LIFETIME_YEARS": config.PLANT_LIFETIME_YEARS,
     "MIN_OPERATING_UTILIZATION": config.MIN_OPERATING_UTILIZATION,
     "PLANT_FIXED_OPERATING_COST": config.PLANT_FIXED_OPERATING_COST,
@@ -300,45 +306,6 @@ def canonical_scenario_name(scenario_name):
 
 def apply_scenario_modifications(data, scenario_name):
     """Apply scenario-specific modifications to data."""
-    def capacity_share_pool_by_year(pool):
-        plants = data["plants"]
-        if "capacity" in plants.columns:
-            province_weight = plants.groupby("province")["capacity"].sum().to_dict()
-        else:
-            province_weight = plants.groupby("province").size().to_dict()
-        provinces = list(data["prov_corridor"].keys())
-        total_weight = sum(province_weight.get(prov, 0.0) for prov in provinces)
-        years = sorted({yr for (_, yr) in pool})
-        result = {}
-        for yr in years:
-            total_pool = sum(pool.get((prov, yr), 0.0) for prov in provinces)
-            for prov in provinces:
-                share = province_weight.get(prov, 0.0) / total_weight if total_weight else 0.0
-                result[(prov, yr)] = total_pool * share
-        return result
-
-    def capacity_weighted_plant_shares():
-        """Within-province capacity shares, replacing accessibility shares (S3).
-
-        In the v5 four-layer structure the plant-level cap is
-        kappa * (A_bio*share_bio + A_wst*share_wst), so removing the accessibility
-        advantage means replacing share_bio/share_wst with capacity shares — there is
-        no separate absolute plant access cap to delete any more.
-        """
-        plants = data["plants"][["plant_id", "province", "capacity"]].copy()
-        plants["plant_id"] = plants["plant_id"].astype(int)
-        plants["capacity"] = plants["capacity"].astype(float)
-        share_bio, share_wst = {}, {}
-        for _, sub in plants.groupby("province"):
-            total = float(sub["capacity"].sum())
-            for row in sub.itertuples(index=False):
-                value = (
-                    float(row.capacity) / total if total > 0 else 1.0 / max(len(sub), 1)
-                )
-                share_bio[int(row.plant_id)] = value
-                share_wst[int(row.plant_id)] = value
-        return share_bio, share_wst
-
     def filter_plant_storage_whitelist(max_distance_km):
         whitelist = data.get("plant_storage", {})
         before = sum(len(routes) for routes in whitelist.values())
@@ -403,16 +370,19 @@ def apply_scenario_modifications(data, scenario_name):
         original_bio = dict(data["af_alloc_bio"])
         original_wst = dict(data["af_alloc_wst"])
         channel = dict(data.get("province_af_pool_channel", {}))
-        equal_pool = capacity_share_pool_by_year(original_pool)
-        share_bio, share_wst = capacity_weighted_plant_shares()
-        province_weight = (
-            data["plants"].groupby("province")["capacity"].sum().to_dict()
-            if "capacity" in data["plants"].columns
-            else data["plants"].groupby("province").size().to_dict()
-        )
-        share_weight = {str(k): float(v) for k, v in province_weight.items()}
-
+        plants = data["plants"].set_index("plant_id")
+        capacity = plants["capacity"].astype(float)
+        if "af_eoy_eligible_ids" in data:
+            capacity = capacity.where(capacity.index.isin(data["af_eoy_eligible_ids"]), 0.0)
+        totals = capacity.groupby(plants["province"]).sum()
+        shares = capacity.div(plants["province"].map(totals).replace(0, 1)).to_dict()
+        share_weight = totals.to_dict()
         provinces_all = list(data["prov_corridor"].keys())
+        national_capacity = sum(share_weight.get(p, 0.0) for p in provinces_all)
+        if national_capacity <= 0:
+            raise ValueError("Spatial equalization requires positive eligible capacity")
+        national_pool = {y: sum(original_pool.get((p, y), 0.0) for p in provinces_all)
+                         for y in config.T_LIST}
 
         def rescale(original, kind):
             """Equalise the spatial distribution while preserving each period's total.
@@ -471,8 +441,9 @@ def apply_scenario_modifications(data, scenario_name):
             return result
 
         data["province_af_pool_ktce"] = {
-            key: (original_pool[key] if int(key[1]) == 2025 else value)
-            for key, value in equal_pool.items()
+            (p, y): (original_pool[p, y] if y == 2025 else
+                     national_pool[y] * (share_weight.get(p, 0.0) / national_capacity))
+            for p in provinces_all for y in config.T_LIST
         }
         # The 2025 BASE YEAR must keep the ORIGINAL plant shares. S3 changes the
         # within-province shares to capacity weights, but m.af_supply[i, 0] is FIXED
@@ -483,12 +454,12 @@ def apply_scenario_modifications(data, scenario_name):
         # constraint, no bounds, i.e. a pure structural contradiction). The S3 intent
         # is to remove FUTURE location advantages, so the base year is stashed here
         # and the builder keeps using the original shares at t = 0.
-        data["af_share_bio_base_year"] = dict(data["af_share_bio"])
-        data["af_share_wst_base_year"] = dict(data["af_share_wst"])
+        data.setdefault("af_share_bio_base_year", data["af_share_bio"])
+        data.setdefault("af_share_wst_base_year", data["af_share_wst"])
         data["af_alloc_bio"] = rescale(original_bio, "bio")
         data["af_alloc_wst"] = rescale(original_wst, "wst")
-        data["af_share_bio"] = dict(share_bio)
-        data["af_share_wst"] = dict(share_wst)
+        data["af_share_bio"] = shares.copy()
+        data["af_share_wst"] = shares.copy()
         data["_af_spatial_equalized"] = True
         data["_af_plant_access_mode"] = (
             "capacity_share_within_province_and_equalised_province_allocation"
@@ -561,7 +532,7 @@ def _planning_counterfactual_report(config, results_dict, capacity_path_counterf
             weight = _by_year(weights, year)
             if weight is None:
                 continue
-            terms.append(float(weight) * float(entry["net_co2_kt"]))
+            terms.append(float(weight) * float(entry.get("budget_co2_kt", entry["net_co2_kt"])))
         if terms:
             cumulative_actual = float(sum(terms))
     budget_target = None
@@ -654,8 +625,55 @@ def run_scenario(
     ccs_min_operating_years=None,
     terminal_value_mode=None,
     storage_rate_scale=None,
+    rcr_af_allocation=None,
+    rcr_af_access_file=None,
+    rcr_af_trajectory_file=None,
+    rcr_utilization_tilt=False,
+    rcr_late_renewal=False,
+    rcr_ordered_exit=False,
+    rcr_loose_af_access=False,
+    rcr_lower_af_ceiling=False,
+    rcr_lower_first_freight_band=False,
+    fixed_capacity_through_year=None,
+    expected_source_sha256=None,
+    certified_near_optimal=False,
+    build_only=False,
+    rcr_calendar=None,
+    rcr_high_load_cost=False,
+    rcr_static_af=False,
+    af_seed_seconds=0,
+    af_candidate_seconds=0,
+    af_candidate_start=None,
+    af_project_channels=0,
+    af_project_start=None,
+    highs_mip_lp_solver=None,
+    af_release_retained_mass_fraction=None,
+    provincial_cement_market=False,
+    historical_market_replay=False,
+    rcr_match_s1=None,
+    rcr_match_mode=None,
+    expected_s1_sha256=None,
+    review_settings=None,
+    no_biomass_dsa_credit=False,
+    no_ccs_reconnection_fee=False,
 ):
     """Run a single scenario and save results."""
+    if provincial_cement_market and (demand_market_node_file or demand_market_arc_file
+            or demand_transport_mode or demand_transport_scale is not None or rcr_lower_first_freight_band):
+        raise ValueError("Node-based clinker freight switches cannot be applied to the provincial cement market")
+    if historical_market_replay and (not provincial_cement_market or not fixed_capacity_path
+            or fixed_capacity_mode != "turnover"):
+        raise ValueError("Historical market replay requires a provincial-market run fixing only the asset path")
+    if af_project_channels < 0 or (af_project_start and not af_project_channels):
+        raise ValueError("AF projection start requires a positive number of projected channels")
+    if af_project_channels and (af_seed_seconds or near_opt_identity_reference or near_opt_cost_reference):
+        raise ValueError("AF projection has a separate solve path and start")
+    if highs_mip_lp_solver and str(solver or SOLVER).lower() not in {"highs", "highspy"}:
+        raise ValueError("The MIP LP algorithm option requires HiGHS")
+    if af_candidate_seconds < 0 or (af_candidate_start and not af_candidate_seconds):
+        raise ValueError("A candidate start requires a positive candidate budget")
+    if af_candidate_seconds and (fixed_capacity_path or near_opt_identity_reference or af_seed_seconds or af_project_channels):
+        raise ValueError("AF candidate search is for free turnover with no other start-search mode")
     requested_scenario = scenario_name
     scenario_name = canonical_scenario_name(scenario_name)
     if scenario_name != requested_scenario:
@@ -935,20 +953,16 @@ def run_scenario(
         config.CCS_MIN_OPERATING_YEARS = years
         print(
             f"  CCS minimum operating commitment override: {years} years "
-            "(K1/K2 arm: 0 removes the commitment set by construction; "
-            "central is 15)"
+            "(0 allows retirement after investment)"
         )
     if terminal_value_mode is not None:
         tv_mode = str(terminal_value_mode)
-        if tv_mode not in {"none", "annuity_consistent_guarded"}:
+        if tv_mode not in {"none", "host_service", "annuity_consistent_guarded"}:
             raise ValueError(
-                "--terminal-value-mode expects none|annuity_consistent_guarded"
+                "--terminal-value-mode expects host_service|none|annuity_consistent_guarded"
             )
         config.TERMINAL_VALUE_MODE = tv_mode
-        print(
-            f"  Terminal value mode: {tv_mode} (R6 arm; factor table and guard "
-            "rule registered in parameters/terminal_value_commitment_20260914.md)"
-        )
+        print(f"  Terminal value mode: {tv_mode}")
     if storage_rate_scale is not None:
         scale = float(storage_rate_scale)
         if not 0.0 < scale <= 10.0:
@@ -962,6 +976,13 @@ def run_scenario(
         config.INCLUDE_CARBON_COST_IN_OBJECTIVE = True
     if include_full_fuel_cost:
         config.INCLUDE_FULL_FUEL_COST_IN_OBJECTIVE = True
+    if rcr_lower_first_freight_band:
+        if demand_transport_scale is not None or demand_transport_mode is not None:
+            raise ValueError("The RCR first-band change requires the unscaled segmented tariff")
+        first, *remaining = config.DEMAND_TRANSPORT_COST_SEGMENTS
+        config.DEMAND_TRANSPORT_COST_SEGMENTS = (
+            (first[0], rcr_settings.FREIGHT_FIRST_BAND_SENSITIVITY), *remaining
+        )
     print(
         "  Emission target: "
         f"{getattr(config, 'EMISSION_TARGET_MODE', 'milestone')}"
@@ -977,8 +998,32 @@ def run_scenario(
     # Load data
     print("\n[1/6] Loading and preprocessing data...")
     t_phase = time.time()
-    data = load_all()
-    data["market_input_provenance"] = validate_market_inputs(data, config)
+    data = load_all(provincial_cement_market=True) if provincial_cement_market else load_all()
+    if data.get("af_delivery_settings") and (af_biogenic_co2_per_tce is not None or beta_af is not None):
+        raise ValueError("The delivered W5 fleet uses separate biomass and RDF carbon factors; "
+                         "mixed-fuel overrides apply only to historical fleets.")
+    if no_biomass_dsa_credit or no_ccs_reconnection_fee:
+        settings = dict(data.get("af_delivery_settings") or {})
+        if not settings.get("mixed_capture_intervals"):
+            raise ValueError("Biomass / reconnection controls require the mixed W5 fleet")
+        if no_biomass_dsa_credit:
+            settings["biomass_dsa_credit"] = False
+        if no_ccs_reconnection_fee:
+            settings["ccs_reconnect_fraction"] = 0.
+        data["af_delivery_settings"] = settings
+    if rcr_static_af:
+        data["af_release_policy"] = "static"
+        data.pop("af_release_retained_mass_fraction", None)
+    if af_release_retained_mass_fraction is not None:
+        if data.get("af_release_policy") != "limited_v1" or not 0 < af_release_retained_mass_fraction <= 1:
+            raise ValueError("Retained AF mass requires limited release and a fraction in (0, 1]")
+        data["af_release_retained_mass_fraction"] = af_release_retained_mass_fraction
+    if data.get("af_release_policy") in ("limited_v1", "cell_match_v1") and (rcr_loose_af_access or rcr_af_trajectory_file):
+        raise ValueError("Use --rcr-static-af for an external allocation trajectory or headroom-only diagnostic")
+    if rcr_utilization_tilt:
+        rcr_settings.apply_utilization_tilt(data, config)
+    if not provincial_cement_market:
+        data["market_input_provenance"] = validate_market_inputs(data, config)
     valid_demand = tuple(getattr(config, "VALID_DEMAND_SCENARIOS", ()))
     if valid_demand and config.DEMAND_SCENARIO not in valid_demand:
         raise ValueError(
@@ -998,9 +1043,79 @@ def run_scenario(
     print("\n[2/6] Applying scenario switches...")
     t_phase = time.time()
     data = apply_scenario_modifications(data, scenario_name)
-    data["model_input_sha256"] = fingerprint({k: v for k, v in data.items() if k != "market_input_provenance"})
-    source_root = Path(__file__).resolve().parent
-    data["model_code_sha256"] = fingerprint({str(p.relative_to(source_root)): sha256(p) for p in sorted(source_root.rglob("*.py"))})
+    if rcr_match_s1 is not None and rcr_af_allocation is None:
+        rcr_af_allocation = "national"
+    if rcr_match_s1 is None and (rcr_af_allocation in ("national", "bridge")
+                                 or rcr_match_mode is not None or expected_s1_sha256 is not None):
+        raise ValueError("Matched treatments require --rcr-match-s1")
+    if rcr_af_allocation is not None and scenario_name != "S1_baseline":
+        raise ValueError("RCR allocation treatments use S1_baseline as their common starting model")
+    if rcr_af_access_file or rcr_af_trajectory_file:
+        if scenario_name != "S1_baseline" or (rcr_af_allocation and data.get("af_release_policy") != "cell_match_v1"):
+            raise ValueError("Only matched RCR fleets support a shared alternative map")
+        rcr_settings.apply_af_access_input(data, rcr_af_access_file, rcr_af_trajectory_file, config)
+    if review_settings and not provincial_cement_market:
+        raise ValueError("Reviewed paper controls require the provincial cement market")
+    if provincial_cement_market and (scenario_name == "S1_baseline" or review_settings):
+        revision_controls.apply_review_controls(data, config, review_settings)
+    if rcr_high_load_cost:
+        data["high_load_settings"] = dict(threshold=RCR_HIGH_UTILIZATION_THRESHOLD,
+                                          peak=RCR_HIGH_UTILIZATION_PEAK,
+                                          segments=RCR_HIGH_UTILIZATION_SEGMENTS)
+    if rcr_calendar:
+        data["_rcr_calendar"] = rcr_calendar
+        data["seasonal_capacity_limits"] = rcr_settings.seasonal_capacity_limits(
+            rcr_calendar, config.DAYS_PER_YEAR)
+    if rcr_ordered_exit:
+        data["ordered_exit"] = dict(fraction=rcr_settings.ORDERED_EXIT_FRACTION,
+                                    years=rcr_settings.ORDERED_EXIT_YEARS)
+    if rcr_late_renewal:
+        data["_rcr_late_renewal"] = True
+    if rcr_loose_af_access:
+        data["_rcr_af_headroom"] = rcr_settings.AF_HEADROOM_SENSITIVITY
+    if rcr_lower_af_ceiling:
+        data["_rcr_af_ceiling"] = rcr_settings.AF_CEILING_SENSITIVITY
+    if (fixed_capacity_through_year is not None or expected_source_sha256 is not None
+            or rcr_af_trajectory_file is not None) and fixed_capacity_path is None:
+        raise ValueError("RCR path options and redistribution require --fixed-capacity-path")
+    if rcr_af_trajectory_file and fixed_capacity_through_year is not None:
+        raise ValueError("Redistribution access trajectories require full-path fixing")
+    data["turnover_anchor_sha256"] = rcr_settings.turnover_anchor_fingerprint(data, config)
+    data["scenario_settings_sha256"] = fingerprint({
+        **({"provincial_cement_market": data["market_input_provenance"]["market_sha256"]}
+           if provincial_cement_market else {}),
+        **({"af_delivery_settings": data["af_delivery_settings"]} if data.get("af_delivery_settings") else {}),
+        **({"af_release_retained_mass_fraction": data["af_release_retained_mass_fraction"]}
+           if "af_release_retained_mass_fraction" in data else {}),
+        **{key: getattr(config, key) for key in _CONFIG_OVERRIDE_DEFAULTS if "_FILE" not in key},
+        **{key: getattr(config, key) for key in (
+            "CCS_PARAMS", "OFFSHORE_PARAMS", "EMISSION_TARGET_MODE", "CARBON_BUDGET_CASE",
+            "TERMINAL_VALUE_ASSET_LIVES", "TERMINAL_VALUE_MIN_INHORIZON_SERVICE",
+            "CARBON_BUDGET_CASES", "COST_BOUNDARY", "DEMAND_SCENARIO",
+            "INCLUDE_CARBON_COST_IN_OBJECTIVE", "INCLUDE_FULL_FUEL_COST_IN_OBJECTIVE")},
+    })
+    data["model_code_sha256"] = model_code_fingerprint()
+    if "review_settings" in data:
+        # Capture the common model BEFORE changing pools, prices or turnover locks.
+        data["review_base_sha256"] = fingerprint({
+            k: v for k, v in data.items() if k != "market_input_provenance"})
+    if rcr_af_allocation is not None:
+        rcr_settings.apply_af_allocation(data, rcr_af_allocation, config)
+    if rcr_match_s1 is not None:
+        if rcr_match_mode == "per_clinker" and rcr_af_allocation != "national":
+            raise ValueError("S4-N requires the national pool, without provincial allocations")
+        if rcr_af_allocation not in ("national", "strict", "bridge", "plant_only") or not provincial_cement_market or rcr_static_af:
+            raise ValueError("Matched S4 requires a supported allocation and provincial cement market")
+        data["af_s1_match"] = rcr_settings.s1_fuel_match(
+            rcr_match_s1, data, config, mode=rcr_match_mode or "annual")
+        if expected_s1_sha256 and data["af_s1_match"]["s1_result_sha256"] != expected_s1_sha256:
+            raise ValueError("Matched S1 artifact differs from the expected SHA-256")
+        data["scenario_settings_sha256"] = fingerprint((
+            data["scenario_settings_sha256"], rcr_af_allocation, data["af_s1_match"]))
+    data["model_input_sha256"] = fingerprint({
+        key: val for key, val in data.items()
+        if key not in {"market_input_provenance", "turnover_anchor_sha256", "scenario_settings_sha256"}
+    })
     active_flags = sorted(k for k in data if str(k).startswith("_"))
     print(
         f"  Scenario switches complete in {_sec(time.time() - t_phase)}"
@@ -1011,7 +1126,6 @@ def run_scenario(
     print("\n[3/6] Building optimization model...")
     t_phase = time.time()
     model = V4Model(data, config)
-    m = model.build()
     capacity_path_counterfactual = {"enabled": False}
     near_optimal_identity = {"enabled": False}
     if fixed_capacity_path is not None and near_opt_identity_reference is not None:
@@ -1019,18 +1133,27 @@ def run_scenario(
             "--fixed-capacity-path and --near-opt-identity-reference are mutually exclusive"
         )
     if fixed_capacity_path is not None:
-        capacity_path_counterfactual = fix_capacity_turnover_from_results(
-            model,
-            fixed_capacity_path,
+        m = model.build(turnover=dict(
+            source_path=fixed_capacity_path,
             include_utilization=(fixed_capacity_mode == "turnover_and_dispatch"),
-        )
+            through_year=fixed_capacity_through_year,
+            expected_source_sha256=expected_source_sha256,
+            historical_market_replay=historical_market_replay,
+            require_rcr_anchor=("af_eoy_eligible_ids" in data or expected_source_sha256 is not None
+                                or rcr_af_trajectory_file is not None),
+        ))
+        capacity_path_counterfactual = model.turnover_fix
         print(
             "  Capacity-turnover counterfactual: fixed "
             f"{'/'.join(capacity_path_counterfactual['fixed_variables'])} for "
             f"{capacity_path_counterfactual['fixed_plants']} plants "
             f"from {capacity_path_counterfactual['source_scenario']}"
         )
+    else:
+        m = model.build()
     near_optimal_study = None
+    if certified_near_optimal and near_opt_identity_reference is None:
+        raise ValueError("Certification requires a strict S4 identity and cost reference")
     if near_opt_identity_reference is not None:
         if near_opt_cost_reference is None:
             raise ValueError(
@@ -1044,12 +1167,13 @@ def run_scenario(
             cost_tolerance=near_opt_cost_tolerance,
             direction=near_opt_direction,
             scope=near_opt_scope,
+            certified=certified_near_optimal,
         )
         near_optimal_identity = dict(near_optimal_study["public"])
         print(
             "  Near-optimal identity experiment: "
             f"{near_opt_direction} {near_opt_scope} path within "
-            f"{100 * float(near_opt_cost_tolerance):.3f}% of the active-scenario incumbent"
+            f"{100 * float(near_opt_cost_tolerance):.3f}% cost tolerance"
         )
     print(f"  Model construction complete in {_sec(time.time() - t_phase)}")
 
@@ -1071,11 +1195,68 @@ def run_scenario(
                 n_continuous += 1
     for c in m.component_objects(Constraint, active=True):
         for idx in c:
-            n_con += 1
+            if c[idx].active:
+                n_con += 1
 
     print(f"  Model stats: {n_binary} binary + {n_continuous} continuous = {n_binary+n_continuous} vars")
     print(f"  Constraints: {n_con}")
     print(f"  Count phase complete in {_sec(time.time() - t_count)}")
+
+    if build_only:
+        report = {
+            "scenario": scenario_name,
+            "budget_case": model._carbon_budget_case,
+            "cumulative_budget_kt": model._cumulative_target,
+            "terminal_2060_cap_kt": model._terminal_2060_cap,
+            "variables": n_binary + n_continuous,
+            "constraints": n_con,
+            "af_release_policy": data.get("af_release_policy", "static"),
+            "af_release_retained_mass_fraction": data.get("af_release_retained_mass_fraction"),
+            "af_source_pool": ("national_shared" if "af_national_pool" in data else
+                               data.get("af_source_pool") if data.get("af_release_policy") != "static" else None),
+            "af_cells_sha256": data.get("af_cells_sha256"),
+            "af_shipment_variables": sum(getattr(model, "shipment_counts", {}).values()),
+            "af_headroom_by_year": {year: model.af_headroom_at(t) for t, year in enumerate(model.years)},
+            "af_transfer_variables": len(m.af_transfer) if hasattr(m, "af_transfer") else 0,
+            "af_mode": data.get("_af_plant_access_mode", "real"),
+            "theta_by_year": {year: model.technical_tsr_at(t) for t, year in enumerate(model.years)},
+            "fixed_path": capacity_path_counterfactual,
+            "model_input_sha256": data["model_input_sha256"],
+            "review_base_sha256": data.get("review_base_sha256"),
+            "review_settings": data.get("review_settings"),
+            "market_input_provenance": data["market_input_provenance"],
+            "model_code_sha256": data["model_code_sha256"],
+            "turnover_anchor_sha256": data["turnover_anchor_sha256"],
+            "af_eoy_allocation_sha256": data.get("af_eoy_allocation_sha256"),
+            "af_biomass_input_raster": data.get("af_biomass_input_raster"),
+            "af_delivery_settings": data.get("af_delivery_settings"),
+            "af_s1_match": data.get("af_s1_match"),
+            "af_national_pool": data.get("af_national_pool"),
+            "ccs_min_operating_years": int(config.CCS_MIN_OPERATING_YEARS),
+            "terminal_value_mode": config.TERMINAL_VALUE_MODE,
+            "capture_cost_parameters": model.capture_cost_parameters,
+            "terminal_value_asset_lives": config.TERMINAL_VALUE_ASSET_LIVES,
+            "af_eoy_eligible_count": (len(data["af_eoy_eligible_ids"])
+                                      if "af_eoy_eligible_ids" in data else None),
+            "scenario_settings_sha256": data["scenario_settings_sha256"],
+            "high_load_settings": data.get("high_load_settings"),
+            "high_load_constraints": len(m.high_load_bounds) if rcr_high_load_cost else 0,
+            "recorded_unavailability_constraints": len(getattr(m, "recorded_unavailability", ())),
+            "ordered_exit_constraints": len(m.ordered_exit_pace) if rcr_ordered_exit else 0,
+            "calendar_constraints": len(m.seasonal_capacity) if rcr_calendar else 0,
+            "applied_settings": {key: val for key, val in data.items()
+                                 if key.startswith("_rcr_") and isinstance(val, (float, str, bool))},
+        }
+        if af_project_channels:
+            from .model.af_projection import export_master
+            with tempfile.TemporaryDirectory() as temp:
+                networks = export_master(model, Path(temp) / "master.mps", af_project_channels)
+                report["af_projected_channels"] = [
+                    {"province": n.channel.province, "fuel": n.channel.fuel,
+                     "arcs_removed": n.channel.arcs, "arcs_removed_by_period": n.channel.arcs_by_period} for n in networks
+                ]
+        print("  Build-only verification: " + json.dumps(report, sort_keys=True))
+        return report
 
     # Solve
     print("\n[4/6] Configuring and starting solver...")
@@ -1092,16 +1273,24 @@ def run_scenario(
         opts["MIPGap"] = mip_gap
     if threads is not None:
         opts["Threads"] = threads
+    if highs_mip_lp_solver:
+        opts["HiGHSMipLpSolver"] = highs_mip_lp_solver
     opts["tee"] = tee
 
-    print(
-        f"  Solver profile: {profile_name}; "
-        f"{_fmt_options(opts)}"
-    )
+    highs_options = _highs_options(opts) if str(solver_name).lower() in {"highs", "highspy"} else None
+    option_text = (", ".join(f"{key}={value}" for key, value in highs_options.items())
+                   if highs_options is not None else _fmt_options(opts))
+    print(f"  Solver profile: {profile_name}; {option_text}")
     print(f"  Solving with {solver_name}...")
     t0 = time.time()
     if near_optimal_study is None:
-        results = model.solve(solver=solver_name, options=opts)
+        projection = (dict(af_project_channels=af_project_channels, af_project_start=af_project_start)
+                      if af_project_channels else {})
+        if af_candidate_seconds:
+            projection.update(af_candidate_seconds=af_candidate_seconds, af_candidate_start=af_candidate_start,
+                              af_candidate_checkpoint=Path(output_dir or RESULTS_DIR))
+        results = model.solve(solver=solver_name, options=opts, af_seed_seconds=af_seed_seconds,
+                              **projection)
     else:
         results, near_optimal_identity = solve_near_optimal_identity(
             model,
@@ -1157,6 +1346,23 @@ def run_scenario(
         "options": opts,
         **solver_diagnostics,
     }
+    if hasattr(model, "rolling_report"):
+        results_dict["solver"]["rolling_search"] = model.rolling_report
+    if str(solver_name).lower() == "copt":
+        results_dict["solver"]["effective_copt_options"] = {
+            "TimeLimit": model.af_candidate_report["unrestricted_budget_s"] if af_candidate_seconds else opts["TimeLimit"],
+            "RelGap": opts["MIPGap"], "Threads": opts["Threads"]}
+    if af_candidate_seconds:
+        results_dict["solver"]["af_candidate"] = model.af_candidate_report
+    if highs_options is not None:
+        results_dict["solver"]["effective_highs_options"] = highs_options
+    if af_seed_seconds:
+        key = "cell_matching_seed" if hasattr(model.model, "routes") else "zero_transfer_seed"
+        results_dict["solver"][key] = model.af_seed_report
+        results_dict["solver"]["formal_runtime_s"] = gm.Runtime
+        results_dict["solver"]["formal_mip_focus"] = gm.Params.MIPFocus
+    if af_project_channels:
+        results_dict["solver"]["af_projection"] = model.af_projection_report
     results_dict["scenario"] = scenario_name
     results_dict["demand_scenario"] = config.DEMAND_SCENARIO
     results_dict["carbon_budget_case"] = config.CARBON_BUDGET_CASE
@@ -1170,6 +1376,8 @@ def run_scenario(
         config, results_dict, capacity_path_counterfactual
     )
     results_dict["near_optimal_identity"] = near_optimal_identity
+    results_dict["solver"]["bound_scope"] = near_optimal_identity.get(
+        "economic_bound_scope", "fixed_turnover" if capacity_path_counterfactual.get("enabled") else "free_target")
     results_dict["scenario_adjustments"] = {
         k: v for k, v in data.items()
         if str(k).startswith("_") and isinstance(v, (int, float, str, bool, dict))
@@ -1241,6 +1449,17 @@ def main():
                         help="Override Gurobi MIPGap.")
     parser.add_argument("--threads", type=int, default=None,
                         help="Override Gurobi Threads. Use 0 for all available threads.")
+    parser.add_argument("--af-release-retained-mass-fraction", type=float,
+                        help="Fraction of multi-receiver rights mass retaining retirement transfers, by province and fuel (1 for all)")
+    parser.add_argument("--af-candidate-seconds", type=float, default=0, help="Within the case limit, seconds for reserved AF search and full y/r redispatch")
+    parser.add_argument("--af-candidate-start", type=Path, help="Full named .sol to certify on this target and fit delivery shares")
+    parser.add_argument("--af-seed-seconds", type=int, default=0)
+    parser.add_argument("--af-project-channels", type=int, default=0,
+                        help="Use HiGHS projection for this many of the largest AF channels")
+    parser.add_argument("--af-project-start", type=Path,
+                        help="HiGHS solution to verify on the full AF model before warm starting")
+    parser.add_argument("--highs-mip-lp-solver", choices=("choose", "simplex", "ipx"),
+                        help="HiGHS algorithm for MIP relaxations without a basis")
     parser.add_argument("--tee", action="store_true",
                         help="Show Gurobi solver log.")
     parser.add_argument("--target-mode", default=None,
@@ -1386,6 +1605,10 @@ def main():
             "interpretable."
         ),
     )
+    parser.add_argument("--provincial-cement-market", action="store_true",
+                        help="Use the paper's 31-province cement-equivalent product market.")
+    parser.add_argument("--historical-market-replay", action="store_true",
+                        help="Evaluate a previous market's y/r path on the provincial market for diagnosis.")
     parser.add_argument(
         "--demand-market-node-file", default=None,
         help=("Alternate market-node CSV (see build_market_nodes.py --out-nodes). "
@@ -1397,29 +1620,30 @@ def main():
         "--demand-market-arc-file", default=None,
         help="Alternate market-arc CSV, paired with --demand-market-node-file.",
     )
+    parser.add_argument("--no-biomass-dsa-credit", action="store_true",
+                        help="Report stored W5 biomass CO2 without a direct-budget credit.")
+    parser.add_argument("--no-ccs-reconnection-fee", action="store_true",
+                        help="Waive the one-time renewal fee on inherited capture capacity.")
     parser.add_argument(
         "--ccs-min-operating-years", type=int, default=None,
         help=(
-            "Override CCS_MIN_OPERATING_YEARS (central 15). 0 removes the "
-            "commitment constraint set by construction -- the K1/K2 lock-in "
-            "counterfactual arm (registered 2026-09-14)."
+            "Override the fleet's CCS commitment. Current central 0 permits host "
+            "retirement after investment. Use 15 for the former commitment."
         ),
     )
     parser.add_argument(
         "--terminal-value-mode", default=None,
-        choices=["none", "annuity_consistent_guarded"],
+        choices=["host_service", "none", "annuity_consistent_guarded"],
         help=(
-            "R6 end-of-horizon arm: annuity_consistent_guarded charges stock "
-            "investments (CCS additions, same-site renewal) at their "
-            "within-horizon annuity share, with no salvage for vintages whose "
-            "in-horizon service is shorter than 15 years. Central is none."
+            "Current paper default host_service credits surviving assets at the horizon. "
+            "Use none for gross spending or annuity_consistent_guarded for the legacy R6 arm."
         ),
     )
     parser.add_argument(
         "--storage-rate-scale", type=float, default=None,
         help=(
             "Scale the effective per-sink injection-rate cap (central 1.0; "
-            "R8 sensitivity arm uses 2.0). The rate constraint binds on ~60% "
+            "R8 sensitivity arm uses 2.0). The rate constraint binds on ~60%% "
             "of used sink-periods, so this tests whether CCS siting is an "
             "artifact of the injection-rate calibration."
         ),
@@ -1525,6 +1749,31 @@ def main():
         default=None,
         help="Optional MIP gap for the identity-extremum phase.",
     )
+    revision_controls.add_review_arguments(parser)
+    parser.add_argument("--rcr-match-mode", choices=rcr_settings.MATCH_MODES,
+                        help="Annual by default. per_clinker allocates each fuel per tonne of actual clinker. Free matches only unit prices.")
+    parser.add_argument("--expected-s1-sha256")
+    parser.add_argument("--rcr-static-af", action="store_true", help="Use frozen end-year fuel entitlements with static headroom.")
+    parser.add_argument("--rcr-af-allocation", choices=rcr_settings.ALLOCATION_MODES,
+                        help="Matched S4 defaults to national pools. Strict retains capacity-weighted province pools.")
+    parser.add_argument("--rcr-match-s1", type=Path,
+                        help="S1 result JSON or JSON.GZ defining per-fuel targets and annual national delivered prices")
+    parser.add_argument("--rcr-af-access-file",
+                        help="Future AF map; use precomputed year-end shares on a working RCR fleet.")
+    parser.add_argument("--rcr-af-trajectory-file")
+    parser.add_argument("--rcr-utilization-tilt", action="store_true")
+    parser.add_argument("--rcr-ordered-exit", action="store_true")
+    parser.add_argument("--rcr-late-renewal", action="store_true")
+    parser.add_argument("--rcr-loose-af-access", action="store_true")
+    parser.add_argument("--rcr-high-load-cost", action="store_true",
+                        help="Use the registered RCR incremental production cost curve after 2025")
+    parser.add_argument("--rcr-calendar", choices=rcr_settings.CALENDAR_MODES)
+    parser.add_argument("--rcr-lower-af-ceiling", action="store_true")
+    parser.add_argument("--rcr-lower-first-freight-band", action="store_true")
+    parser.add_argument("--fixed-capacity-through-year", type=int)
+    parser.add_argument("--expected-source-sha256")
+    parser.add_argument("--certified-near-optimal", action="store_true")
+    parser.add_argument("--build-only", action="store_true")
     args = parser.parse_args()
 
     run_scenario(
@@ -1570,12 +1819,42 @@ def main():
         beta_af=args.beta_af,
         planning_mode=args.planning_mode,
         demand_market_node_file=args.demand_market_node_file,
+        provincial_cement_market=args.provincial_cement_market,
+        historical_market_replay=args.historical_market_replay,
         demand_market_arc_file=args.demand_market_arc_file,
         demand_transport_scale=args.demand_transport_scale,
         eor_revenue=args.eor_revenue,
         ccs_min_operating_years=args.ccs_min_operating_years,
+        no_biomass_dsa_credit=args.no_biomass_dsa_credit,
+        no_ccs_reconnection_fee=args.no_ccs_reconnection_fee,
         terminal_value_mode=args.terminal_value_mode,
         storage_rate_scale=args.storage_rate_scale,
+        rcr_af_allocation=args.rcr_af_allocation,
+        rcr_match_s1=args.rcr_match_s1,
+        rcr_match_mode=args.rcr_match_mode,
+        expected_s1_sha256=args.expected_s1_sha256,
+        review_settings=revision_controls.review_from_args(args),
+        rcr_static_af=args.rcr_static_af,
+        af_release_retained_mass_fraction=args.af_release_retained_mass_fraction,
+        af_seed_seconds=args.af_seed_seconds,
+        af_candidate_seconds=args.af_candidate_seconds, af_candidate_start=args.af_candidate_start,
+        af_project_channels=args.af_project_channels,
+        af_project_start=args.af_project_start,
+        highs_mip_lp_solver=args.highs_mip_lp_solver,
+        rcr_af_access_file=args.rcr_af_access_file,
+        rcr_af_trajectory_file=args.rcr_af_trajectory_file,
+        rcr_utilization_tilt=args.rcr_utilization_tilt,
+        rcr_late_renewal=args.rcr_late_renewal,
+        rcr_ordered_exit=args.rcr_ordered_exit,
+        rcr_calendar=args.rcr_calendar,
+        rcr_high_load_cost=args.rcr_high_load_cost,
+        rcr_loose_af_access=args.rcr_loose_af_access,
+        rcr_lower_af_ceiling=args.rcr_lower_af_ceiling,
+        rcr_lower_first_freight_band=args.rcr_lower_first_freight_band,
+        fixed_capacity_through_year=args.fixed_capacity_through_year,
+        expected_source_sha256=args.expected_source_sha256,
+        certified_near_optimal=args.certified_near_optimal,
+        build_only=args.build_only,
     )
 
 

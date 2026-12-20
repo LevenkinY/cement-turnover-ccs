@@ -15,6 +15,7 @@ import numpy as np
 import pandas as pd
 
 from src_v5.config_v5 import DATA_INPUT
+from src_v5.data_loader_v5 import load_storage
 
 # ── Config ────────────────────────────────────────────────────────────────
 CLUSTER_PARAMS = {
@@ -34,7 +35,6 @@ CLUSTER_PARAMS = {
     'singleton_ratio_max': 0.25,
 }
 
-STORAGE_CSV = DATA_INPUT / "storage" / "storage_data_tif.csv"
 OUTPUT_CLUSTERS = DATA_INPUT / "plants" / "cluster_assignment.csv"
 OUTPUT_WHITELIST = DATA_INPUT / "storage" / "cluster_sink_whitelist.csv"
 
@@ -221,9 +221,7 @@ def build_clusters():
 
     # ── Cluster-sink whitelist ─────────────────────────────────────────────
     print("Building cluster-sink whitelist...")
-    storage_df = pd.read_csv(STORAGE_CSV)
-    if 'is_offshore' not in storage_df.columns:
-        storage_df['is_offshore'] = False
+    storage_df = load_storage()
 
     n_dsa = CLUSTER_PARAMS['cluster_dsa_candidates']
     n_eor = CLUSTER_PARAMS['cluster_eor_candidates']

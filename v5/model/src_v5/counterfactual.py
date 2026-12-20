@@ -385,10 +385,21 @@ def _reference_dispatch_preflight(
 def finalize_capacity_path_diagnostics(results, metadata, capacities):
     """Attach realized dispatch-deviation evidence after a successful solve."""
 
-    if not metadata.get("dispatch_fixing"):
+    if not metadata.get("enabled") or not results.get("plants"):
         return metadata
     source_path = Path(metadata["source_path"])
-    source = json.loads(source_path.read_text(encoding="utf-8"))
+    raw = source_path.read_bytes()
+    if hashlib.sha256(raw).hexdigest() != metadata["source_sha256"]:
+        raise CapacityPathError("source path changed during evaluation")
+    source = json.loads(raw)
+    years = metadata.get("fixed_years") or sorted(int(y) for y in results["summary"])
+    expected = extract_capacity_turnover_path(source, capacities, years)
+    realized = extract_capacity_turnover_path(results, capacities, years)
+    if expected != realized:
+        raise CapacityPathError("solved output differs from the fixed operation and renewal path")
+    metadata["turnover_identity_verified"] = True
+    if not metadata.get("dispatch_fixing"):
+        return metadata
     repairs = {
         (int(row["plant_id"]), int(row["year"])): float(row["repaired_u"])
         for row in metadata["dispatch_fixing"].get("reference_repairs", [])
@@ -575,6 +586,10 @@ def fix_capacity_turnover_from_results(
     dispatch_band_tolerance=DISPATCH_BAND_TOLERANCE,
     reference_repair_tolerance=DISPATCH_BAND_TOLERANCE,
     expected_provenance_sha256=None,
+    through_year=None,
+    expected_source_sha256=None,
+    require_rcr_anchor=False,
+    historical_market_replay=False,
 ):
     """Fix a built V4 model's capacity-turnover path from a result JSON file."""
 
@@ -594,6 +609,31 @@ def fix_capacity_turnover_from_results(
         ) from exc
 
     validate_reference_incumbent(results)
+    source_sha = hashlib.sha256(raw).hexdigest()
+    if expected_source_sha256 is not None and source_sha != expected_source_sha256:
+        raise CapacityPathError("source artifact differs from the requested SHA-256")
+    market = getattr(v4_model, "data", {}).get("market_input_provenance", {}).get("market_sha256")
+    source_market = (results.get("effective_config", {}).get("market_input_provenance") or {}).get("market_sha256")
+    if historical_market_replay:
+        if not market or include_utilization or not require_rcr_anchor:
+            raise CapacityPathError("Historical market replay requires an anchored provincial-market turnover path")
+    elif market != source_market or (results.get("capacity_path_counterfactual") or {}).get("historical_market_replay"):
+        raise CapacityPathError("Capacity path belongs to a different product market; "
+                                "select --historical-market-replay only for a diagnostic")
+    if require_rcr_anchor:
+        common = v4_model.data.get("review_base_sha256")
+        if common and not historical_market_replay and common != (results.get("effective_config") or {}).get("review_base_sha256"):
+            raise CapacityPathError("capacity path uses different reviewed inputs, code or settings")
+        expected = v4_model.data.get("turnover_anchor_sha256")
+        observed = (results.get("effective_config") or {}).get("turnover_anchor_sha256")
+        if not expected or expected != observed:
+            raise CapacityPathError("source and evaluator do not share the RCR fleet and 2025 anchor")
+    trajectory_sha = getattr(v4_model, "data", {}).get("_rcr_redistribution_source_sha256")
+    if trajectory_sha is not None and trajectory_sha != source_sha:
+        raise CapacityPathError("redistribution inputs were produced for a different fixed path")
+    if through_year is not None and (through_year not in v4_model.years or include_utilization):
+        raise CapacityPathError("A staged cutoff must be a modeled year and use turnover-only fixing")
+    fixed_years = [y for y in v4_model.years if through_year is None or y <= through_year]
 
     if expected_provenance_sha256 is not None:
         observed_provenance = (
@@ -648,6 +688,8 @@ def fix_capacity_turnover_from_results(
             reference_repair_tolerance=reference_repair_tolerance,
         )
     for (variable, plant_id, period_idx), fixed_value in path.items():
+        if v4_model.years[period_idx] not in fixed_years:
+            continue
         if variable == "u" and include_utilization:
             if period_idx == 0:
                 continue
@@ -661,10 +703,14 @@ def fix_capacity_turnover_from_results(
             continue
         getattr(v4_model.model, variable)[plant_id, period_idx].fix(fixed_value)
 
+    if getattr(v4_model, "release_audit", None) is not None:
+        v4_model._install_af_release([v4_model.years.index(y) for y in fixed_years])
+
     fixed_variables = ["y", "r"]
     bounded_variables = ["u"] if include_utilization else []
     adaptive_variables = [
         "af_supply",
+        "af_bio",
         "k_af",
         "z",
         "k_ccs",
@@ -682,20 +728,23 @@ def fix_capacity_turnover_from_results(
             else "reference_capacity_turnover_fixed_before_low_carbon_reoptimization"
         ),
         "source_path": str(source_path),
-        "source_sha256": hashlib.sha256(raw).hexdigest(),
+        "source_sha256": source_sha,
+        **({"historical_market_replay": True, "source_market_sha256": source_market,
+            "evaluation_market_sha256": market} if historical_market_replay else {}),
         "source_scenario": results.get("scenario"),
         "source_demand_scenario": reference_demand,
         "source_carbon_budget_case": reference_budget,
         "fixed_variables": fixed_variables,
         "bounded_variables": bounded_variables,
         "adaptive_variables": adaptive_variables,
-        "fixed_plant_period_values": 2 * len(v4_model.I) * len(v4_model.years),
+        "fixed_plant_period_values": 2 * len(v4_model.I) * len(fixed_years),
         "bounded_plant_period_values": (
             len(v4_model.I) * (len(v4_model.years) - 1)
             if include_utilization else 0
         ),
         "fixed_plants": len(v4_model.I),
-        "fixed_periods": len(v4_model.years),
+        "fixed_periods": len(fixed_years),
+        "fixed_years": fixed_years,
         "dispatch_fixing": dispatch_report,
         "interpretation": (
             "Plant operation and same-site renewal are inherited from the "

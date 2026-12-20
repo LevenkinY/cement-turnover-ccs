@@ -1,38 +1,24 @@
-# Data and results are intentionally outside this code-only distribution.
-/data/
-/input/
-/results/
-/output/
-# Manuscript material is not distributed. The one exception is the figure
-# programs themselves, which are code and are part of the released pipeline.
-# Anything those programs write (PNG, PDF, CSV) remains ignored.
-/paper/*
-!/paper/RCR/
-/paper/RCR/*
-!/paper/RCR/figure_build/
-!/paper/RCR/figure_build/*.py
-*.csv
-*.xlsx
-*.xls
-*.parquet
-*.geojson
-*.shp
-*.dbf
-*.shx
-*.tif
-*.tiff
-*.png
-*.pdf
-*.docx
-*.zip
-*.log
-*.lic
-.env*
-*credentials*
-*token*
+# Only source code and its documentation belong here.
+*
+!*/
+!*.py
+!*.cpp
+!README.md
+!docs/*.md
+!CITATION.md
+!CITATION.cff
+!LICENSE
+!RELEASE_NOTES.md
+!.gitignore
+!.gitattributes
+!SHA256SUMS.txt
+!requirements*.txt
+!pytest.ini
 .venv/
 __pycache__/
-*.py[cod]
-.DS_Store
 .pytest_cache/
-/local_test_report.txt
+data/
+input/
+output/
+work/
+logs/

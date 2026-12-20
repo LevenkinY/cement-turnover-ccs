@@ -15,15 +15,14 @@ Two defects in the v4 builder are corrected here:
    discs that cover it (the convention already stated in the project's own
    REALISM_STRUCTURE_UPDATE.md M2'), giving 1,455 ktce.
 
-The output gives each plant's accessibility PER CHANNEL (MSW and biomass, in
-ktce/yr). It is used as a *relative* weight within each province to allocate the
-province resource pool — the raster is a technical-potential atlas, ~25-66x the
-statistics-based deployable pool, so its absolute level must not be used as a cap.
-
-Output: v5/data/plant_af_access_corrected.csv
+The per-channel catchments supply relative weights within each province. For
+the W5 fleet the biomass raster describes residual resources available for
+energy, and the separately compiled provincial W5 pool includes its versioned
+industry access factor. The default output belongs to the selected fleet revision.
 """
 from __future__ import annotations
 
+import sys
 import time
 from pathlib import Path
 
@@ -31,13 +30,11 @@ import numpy as np
 import pandas as pd
 import rasterio
 
-PROJECT_ROOT = Path(__file__).resolve().parents[3]
-V5_DATA = PROJECT_ROOT / "v5" / "data"
-DATA_RAW = PROJECT_ROOT / "data" / "raw"
-DATA_INPUT = PROJECT_ROOT / "data" / "model_input"
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from src_v5.config_v5 import DATA_INPUT, DATA_RAW, FLEET_REVISION_DIR, V5_DATA
+from src_v5.fleet_inputs import biomass_raster
 
 POP_TIF = DATA_RAW / "population" / "chn_pd_2020_1km_UNadj.tif"
-BIO_TIF = DATA_RAW / "biomass" / "bioenergy_s1_AFE_max.tif"
 PLANT_XLSX = DATA_INPUT / "plants" / "plant_data.xlsx"
 OUT_CSV = V5_DATA / "plant_af_access_corrected.csv"
 
@@ -67,18 +64,16 @@ def _disc(lat0, lon0, radius_km, lat_c, lon_c, shape):
     dlat = np.radians(la - lat0)
     dlon = np.radians(lo - lon0)
     a = np.sin(dlat / 2) ** 2 + np.cos(np.radians(lat0)) * np.cos(np.radians(la)) * np.sin(dlon / 2) ** 2
-    within = 2 * 6371.0 * np.arcsin(np.sqrt(np.clip(a, 0.0, 1.0))) <= radius_km * 1000.0
+    distance_km = 2 * 6371.0 * np.arcsin(np.sqrt(np.clip(a, 0.0, 1.0)))
+    within = distance_km <= radius_km
     return (i0, i1, j0, j1), within
 
 
-def main() -> None:
-    t0 = time.time()
-    V5_DATA.mkdir(parents=True, exist_ok=True)
-    print("=" * 72)
-    print("  v5 plant AF accessibility builder (overlap- and area-corrected)")
-    print("=" * 72)
-
-    with rasterio.open(BIO_TIF) as src:
+def read_grids(fleet=FLEET_REVISION_DIR):
+    """Read biomass energy and align population onto the same grid."""
+    bio_path = biomass_raster(fleet, DATA_RAW)
+    print(f"  biomass resource map: {bio_path.name}", flush=True)
+    with rasterio.open(bio_path) as src:
         bio = src.read(1).astype(np.float64)
         btr = src.transform
         bnod = src.nodata
@@ -112,6 +107,22 @@ def main() -> None:
     print(f"  population on grid: {pop_grid.sum()/1e9:.4f} bn  (China 2020 = 1.412 bn; "
           f"v4 raw-sum method would give {pop.sum()/1e9:.4f} bn)")
 
+    return bio, pop_grid, lat_c, lon_c
+
+
+def main() -> None:
+    import argparse
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--biomass-radius-km", type=float, default=BIO_RADIUS_KM)
+    parser.add_argument("--waste-radius-km", type=float, default=MSW_RADIUS_KM)
+    parser.add_argument("--output", type=Path, default=OUT_CSV)
+    args = parser.parse_args()
+    if not all(np.isfinite(v) and v > 0 for v in (args.biomass_radius_km, args.waste_radius_km)):
+        parser.error("radii must be finite and positive")
+    args.output.parent.mkdir(parents=True, exist_ok=True)
+    t0 = time.time()
+    bio, pop_grid, lat_c, lon_c = read_grids()
+    H, W = bio.shape
     plants = pd.read_excel(PLANT_XLSX).dropna(subset=["longitude", "latitude"]).copy()
     plants["longitude"] = pd.to_numeric(plants["longitude"], errors="coerce")
     plants["latitude"] = pd.to_numeric(plants["latitude"], errors="coerce")
@@ -120,7 +131,7 @@ def main() -> None:
     cnt_msw = np.zeros((H, W), dtype=np.uint16)
     cnt_bio = np.zeros((H, W), dtype=np.uint16)
     for r in plants.itertuples(index=False):
-        for radius, cnt in ((MSW_RADIUS_KM, cnt_msw), (BIO_RADIUS_KM, cnt_bio)):
+        for radius, cnt in ((args.waste_radius_km, cnt_msw), (args.biomass_radius_km, cnt_bio)):
             got = _disc(float(r.latitude), float(r.longitude), radius, lat_c, lon_c, (H, W))
             if got is None:
                 continue
@@ -131,7 +142,7 @@ def main() -> None:
     rows = []
     for r in plants.itertuples(index=False):
         lat0, lon0 = float(r.latitude), float(r.longitude)
-        got = _disc(lat0, lon0, MSW_RADIUS_KM, lat_c, lon_c, (H, W))
+        got = _disc(lat0, lon0, args.waste_radius_km, lat_c, lon_c, (H, W))
         if got is None:
             msw_people = 0.0
         else:
@@ -139,7 +150,7 @@ def main() -> None:
             c = cnt_msw[i0:i1, j0:j1].astype(np.float64)
             share = np.divide(within, c, out=np.zeros_like(c), where=c > 0)
             msw_people = float((pop_grid[i0:i1, j0:j1] * share)[within].sum())
-        got = _disc(lat0, lon0, BIO_RADIUS_KM, lat_c, lon_c, (H, W))
+        got = _disc(lat0, lon0, args.biomass_radius_km, lat_c, lon_c, (H, W))
         if got is None:
             bio_gj = 0.0
         else:
@@ -160,18 +171,10 @@ def main() -> None:
     df["msw_ktce"] = df.msw_kt_yr_50km * MSW_TCE_PER_KT
     df["bio_ktce"] = df.biomass_kt_yr_150km * BIO_TCE_PER_KT
     df["access_ktce"] = df.msw_ktce + df.bio_ktce
-    df.to_csv(OUT_CSV, index=False)
+    df.to_csv(args.output, index=False)
 
-    total = df.access_ktce.sum() / 1000.0
-    fuel_2025 = 1096.769 * 0.105 * 1000.0
-    print(f"\n  national accessibility: {total:,.1f} Mtce/yr "
-          f"(v4 double-counted: 35,147.1 -> divide by {35147.1/total:.1f})")
-    print(f"  channel split: MSW {df.msw_ktce.sum()/df.access_ktce.sum()*100:.1f}% / "
-          f"biomass {df.bio_ktce.sum()/df.access_ktce.sum()*100:.1f}%")
-    print(f"  2025 national fuel demand: {fuel_2025:,.1f} Mtce -> access/fuel = "
-          f"x{total*1000/fuel_2025:.1f}")
-    print(f"\n  output: {OUT_CSV}  ({len(df)} rows, {time.time()-t0:.1f}s)")
-    print("=" * 72)
+    print(f"  mapped energy weights: {df.access_ktce.sum()/1000:,.1f} Mtce/yr")
+    print(f"  output: {args.output}  ({len(df)} rows, {time.time()-t0:.1f}s)")
 
 
 if __name__ == "__main__":

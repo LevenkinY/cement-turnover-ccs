@@ -32,6 +32,11 @@ def fingerprint(value):
                                     ensure_ascii=False, default=str).encode()).hexdigest()
 
 
+def model_code_fingerprint():
+    root = Path(__file__).resolve().parent
+    return fingerprint({str(p.relative_to(root)): sha256(p) for p in sorted(root.rglob("*.py"))})
+
+
 def validate_market_inputs(data, config):
     if not data.get('regional_demand_enabled', False):
         return {}

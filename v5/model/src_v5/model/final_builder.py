@@ -19,11 +19,21 @@ national clinker ratio are external paths.
 
 from __future__ import annotations
 
-import os
 import tempfile
 import time
+from fractions import Fraction
 from pathlib import Path
-from .carbon_streams import add_carbon_streams, fossil_flow_value
+from types import SimpleNamespace
+from .clinker_delivery import ClinkerDeliveries
+from .provincial_cement_market import ProvincialCementMarket
+from src_v5.fleet_inputs import CELL_MATCH
+from src_v5.results.utilities import utility_intensity
+from .af_matching import MatchingModel
+from .high_utilization import add_operating_cost_curve
+from .terminal_service import TerminalService, capture_unit_cost, terminal_report
+from .mixed_capture import bind_mixture, add_reconnections, reconnection_cost, audit_mixture
+from .carbon_streams import (add_carbon_streams, add_split_fuel_streams, fossil_flow_value,
+                             split_fuel_biogenic_capture)
 
 import numpy as np
 import pandas as pd
@@ -33,6 +43,7 @@ from pyomo.environ import (
     Constraint,
     Expression,
     NonNegativeReals,
+    Reals,
     Objective,
     Set,
     Var,
@@ -82,6 +93,21 @@ class _HighsResultAdapter:
     def getVars(self):
         return list(self._variables.values())
 
+    @classmethod
+    def from_projection(cls, names, values, report, status):
+        adapter = cls.__new__(cls)
+        adapter._variables = (
+            {} if values is None
+            else {name: _HighsVariable(name, x) for name, x in zip(names, values)}
+        )
+        adapter.ObjVal = report["incumbent_kCNY"]
+        adapter.ObjBound = report["bound_kCNY"]
+        adapter.MIPGap = report["gap"]
+        adapter.SolCount = int(values is not None)
+        adapter.Runtime = report["seconds"]
+        adapter.Status = status
+        return adapter
+
 
 def _highs_options(options):
     """Translate the portable subset of the established Gurobi profiles."""
@@ -90,6 +116,7 @@ def _highs_options(options):
         "MIPGap": "mip_rel_gap",
         "Threads": "threads",
         "Seed": "random_seed",
+        "HiGHSMipLpSolver": "mip_lp_solver",
     }
     translated = {
         mapping[key]: setting for key, setting in options.items() if key in mapping
@@ -106,6 +133,13 @@ class V4Model:
     def __init__(self, data, config):
         self.data = data
         self.config = config
+        self.inherit_af_design = data.get("inherit_af_design", True)
+        self.transport_storage_learning = data.get("transport_storage_learning", True)
+        if (not isinstance(self.inherit_af_design, bool) or
+                not isinstance(self.transport_storage_learning, bool)):
+            raise ValueError("inherit_af_design and transport_storage_learning must be booleans")
+        self.capture_utility_case = data.get("capture_utility_case", "direct")
+        self.capture_utility_intensity = utility_intensity(self.capture_utility_case)
         self.demand_scenario = str(config.DEMAND_SCENARIO).lower()
         if self.demand_scenario not in data.get("demand", {}):
             raise ValueError(
@@ -187,6 +221,21 @@ class V4Model:
         self.af_biogenic_co2_per_tce = float(
             getattr(cfg, "AF_BIOGENIC_CO2_PER_TCE", 0.0)
         )
+        self.split_fuel_carbon = self.data.get("af_fuel_carbon_accounting") == "split_w5_v1"
+        settings = self.data.get("af_delivery_settings") or {}
+        self.mixed_capture_intervals = settings.get("mixed_capture_intervals", 0)
+        self.biomass_dsa_credit = settings.get("biomass_dsa_credit", False)
+        self.reconnect_fraction = float(settings.get("ccs_reconnect_fraction", 0.))
+        if ((self.mixed_capture_intervals and not self.split_fuel_carbon)
+                or (self.biomass_dsa_credit and not self.mixed_capture_intervals)):
+            raise ValueError("Biomass credit requires mixed W5 capture streams")
+        if self.split_fuel_carbon:
+            params = self.data["af_delivery_settings"]
+            self.beta_bio, self.beta_rdf = float(params["beta_bio"]), float(params["beta_rdf"])
+            self.phi_bio, self.phi_rdf = float(params["phi_bio"]), float(params["phi_rdf"])
+            if not (0 <= self.beta_bio <= 1 and 0 <= self.beta_rdf <= 1
+                    and 0 < self.phi_bio < float("inf") and 0 < self.phi_rdf < float("inf")):
+                raise ValueError("Invalid fuel-specific fossil displacement or biogenic CO2 factor")
         self.arm_path = self.data["process_adjustment"]
         self.ee_path = {int(y): float(v) for y, v in self.data["ee_path"].items()}
         self.clinker_ratio_path = {
@@ -230,8 +279,16 @@ class V4Model:
             getattr(cfg, "ENABLE_REGIONAL_DEMAND",
                     self.data.get("regional_demand_enabled", False))
         )
+        self.provincial_market = None
+        market_tables = self.data.get("provincial_cement_market")
+        if self.data.get("demand_market_unit") == "provincial_cement_equivalent" and market_tables is None:
+            raise ValueError("Provincial market selected without demand shares and routes")
+        if market_tables is not None:
+            if not self.regional_demand_enabled:
+                raise ValueError("Provincial end-use balances require regional demand")
+            self.provincial_market = ProvincialCementMarket(self, market_tables)
         plant_set = set(self.I)
-        if self.regional_demand_enabled:
+        if self.regional_demand_enabled and self.provincial_market is None:
             arcs = {
                 (int(i), int(j)): float(d)
                 for (i, j), d in (self.data.get("demand_arcs") or {}).items()
@@ -289,6 +346,9 @@ class V4Model:
             for i, j in self.dem_arcs:
                 self.dem_arcs_by_plant[i].append(j)
                 self.dem_arcs_by_node[j].append(i)
+            self.deliveries = ClinkerDeliveries(
+                self.dem_arcs_by_plant, self.province_map, arcs, self.dem_arc_cost_per_t
+            )
             # Province attribution is only for reporting inter-provincial flows.
             market_nodes = self.data.get("market_nodes")
             self.dem_node_province = ({
@@ -302,7 +362,7 @@ class V4Model:
             self.dem_nodes = []
             self.dem_node_shares = {}
             self.dem_node_province = {}
-            self.dem_transport_mode = None
+            self.dem_transport_mode = "annual_least_cost_route" if self.provincial_market else None
             self.dem_arcs_by_plant = {i: [] for i in self.I}
             self.dem_arcs_by_node = {}
 
@@ -336,8 +396,17 @@ class V4Model:
                 + bio_term,
                 1.0,
             )
+            design_reference = maximum
+            if self.split_fuel_carbon:
+                # Only the excess of the incoming gross carbon over displaced
+                # coal can raise maximum throughput. Size-cost scaling uses the
+                # standard kiln design reference, independent of this bound.
+                excess = max(0., self.phi_bio - self.coal_ef * self.beta_bio,
+                             self.phi_rdf - self.coal_ef * self.beta_rdf)
+                maximum += (capture_eff * float(cfg.AF_TECHNICAL_TSR_CEILING)
+                            * self.plant_heat_intensity[i] * self.cap[i] * excess)
             self.plant_big_m[i] = maximum
-            ratio = maximum / ref_kt
+            ratio = design_reference / ref_kt
             self.plant_ccs_cost_multiplier[i] = min(
                 max(ratio ** (b_capex - 1.0), clip_lo), clip_hi
             )
@@ -350,20 +419,30 @@ class V4Model:
         self.effective_commission_year = {
             i: max(self.commission_year[i], base_year - lifetime) for i in self.I
         }
+        # An audited terminal status is an input to the opening fleet, so the
+        # forced transition at its first unavailable node is not a discretionary
+        # decommissioning expenditure. A model-selected earlier closure still pays.
+        events = self.data.get("line_availability", {})
+        self.first_recorded_unavailable = {
+            i: next((year for year in self.years[1:] if year >= int(e["confirmed_unavailable_by"][:4])), None)
+            for i, e in events.items()
+        }
         self.expiry_year = {
             i: self.effective_commission_year[i] + lifetime for i in self.I
         }
         self.same_site_renewal_period = {}
+        from src_v5.rcr_settings import LATE_RENEWAL_CAPACITY_TD, LATE_RENEWAL_START
         min_renewal_cap = (
             float(cfg.SAME_SITE_RENEWAL_MIN_CAPACITY_TD)
             * cfg.CAPACITY_T_DAY_TO_KT_YR
         )
         for i in self.I:
-            eligible = [
-                t for t, year in enumerate(self.years)
-                if year > self.expiry_year[i] and self.cap[i] >= min_renewal_cap
-            ]
-            self.same_site_renewal_period[i] = eligible[0] if eligible else None
+            first = next((t for t in self.T if self.years[t] > self.expiry_year[i]), None)
+            threshold = min_renewal_cap
+            if (first is not None and self.data.get("_rcr_late_renewal")
+                    and self.years[first] >= LATE_RENEWAL_START):
+                threshold = LATE_RENEWAL_CAPACITY_TD * cfg.CAPACITY_T_DAY_TO_KT_YR
+            self.same_site_renewal_period[i] = first if self.cap[i] >= threshold else None
 
         self._observed_pilot_enabled = bool(cfg.OBSERVED_PILOT_CCS_ENABLED)
         self._observed_pilot_include_in_targets = bool(
@@ -381,8 +460,8 @@ class V4Model:
             if int(i) in self.I
         }
 
-    def build(self):
-        m = ConcreteModel()
+    def build(self, *, turnover=None):
+        m = MatchingModel() if self.data.get("af_release_policy") == CELL_MATCH else ConcreteModel()
         m.I = Set(initialize=self.I)
         m.T = Set(initialize=self.T, ordered=True)
         m.P = Set(initialize=self.P)
@@ -396,6 +475,7 @@ class V4Model:
         m.u = Var(m.I, m.T, within=NonNegativeReals, bounds=(0, 1))
 
         m.af_supply = Var(m.I, m.T, within=NonNegativeReals)
+        m.af_bio = Var(m.I, m.T, within=NonNegativeReals)
         m.k_af = Var(m.I, m.T, within=NonNegativeReals)
         m.af_add = Var(m.I, m.T, within=NonNegativeReals)
 
@@ -407,26 +487,73 @@ class V4Model:
         m.f_p_eor = Var(m.PS_eor, m.T, within=NonNegativeReals)
 
         # P0-4 v3: clinker shipped from plant i to market node j (kt/yr)
-        if self.regional_demand_enabled:
-            m.DEM_ARC = Set(initialize=self.dem_arcs, dimen=2)
+        if self.regional_demand_enabled and self.provincial_market is None:
+            m.DEM_ARC = Set(initialize=self.deliveries.arcs, dimen=2)
             m.DEM_NODE = Set(initialize=self.dem_nodes)
-            m.f_dem = Var(m.DEM_ARC, m.T, within=NonNegativeReals)
+            m.f_dem_group = Var(m.DEM_ARC, m.T, within=NonNegativeReals)
 
         m.co2_fuel = Var(m.I, m.T, within=NonNegativeReals)
         m.co2_process = Var(m.I, m.T, within=NonNegativeReals)
         m.co2_total = Var(m.I, m.T, within=NonNegativeReals)
-        m.co2_net = Var(m.I, m.T, within=NonNegativeReals)
+        m.co2_net = Var(m.I, m.T, within=Reals if self.biomass_dsa_credit else NonNegativeReals)
         m.slack = Var(m.T, within=NonNegativeReals)
 
         self.model = m
         self._production_constraints(m)
         self._af_constraints(m)
+        self.release_audit = None
+        self.fuel_freight = None
+        if self.data.get("af_delivery_settings"):
+            from .af_freight import FuelFreight
+            self.fuel_freight = FuelFreight(self)
+        fixed_periods = ()
+        if turnover is not None:
+            from ..counterfactual import fix_capacity_turnover_from_results
+            self.turnover_fix = fix_capacity_turnover_from_results(self, **turnover)
+            fixed_periods = [self.years.index(y) for y in self.turnover_fix["fixed_years"]]
+        self._install_af_release(fixed_periods)
+        if self.fuel_freight is not None:
+            self.fuel_freight.install(self)
         self._emission_constraints(m)
         self._ccs_constraints(m)
         self._demand_and_target_constraints(m)
         self._apply_planning_mode(m)
+        self.terminal_service = TerminalService(self) if self.config.TERMINAL_VALUE_MODE == "host_service" else None
         self._objective(m)
         return m
+
+    def _install_af_release(self, fixed_periods):
+        m = self.model
+        if self.data.get("af_release_policy") == CELL_MATCH:
+            from .af_matching import install, strengthen_reachability
+            install(self, fixed_periods)
+            if hasattr(m, "cell_networks"):
+                strengthen_reachability(self)
+            return
+        if self.data.get("af_release_policy") == "limited_v1":
+            import json
+            from .af_release import add_release
+            from src_v5.provenance import sha256
+            if "af_shares_by_year" in self.data or self.af_headroom_at(1) != 1.0:
+                raise ValueError("Endogenous AF release requires one entitlement and no external trajectory")
+            mode = self.data.get("_af_plant_access_mode")
+            neutral = mode in {"strict", "nominal_heat", "plant_only",
+                               "capacity_share_within_province_and_equalised_province_allocation"}
+            groups = {}
+            if not neutral:
+                path = Path(self.config.FLEET_REVISION_DIR) / self.data["af_release_group_file"]
+                if sha256(path) != self.data["af_release_group_sha256"]:
+                    raise ValueError("AF release geometry changed after loading")
+                groups = json.loads(path.read_text())
+            if hasattr(m, "af_transfer_balance"):
+                m.del_component(m.af_transfer_balance)
+                m.del_component(m.af_transfer)
+            if self.fuel_freight is not None:
+                self.fuel_freight.arcs.clear()
+            self.release_audit = add_release(self, self.data, neutral, groups, fixed_periods)
+            if hasattr(m, "af_road_freight"):
+                self.fuel_freight.install(self)
+
 
     def _apply_planning_mode(self, m):
         """Stage-1 of the stepwise (S) counterfactual: no low-carbon measures.
@@ -446,18 +573,9 @@ class V4Model:
         cost. (early_retirement is kept: it is a real resource cost of the turnover
         decision, not a low-carbon measure.)
 
-        k_af is deliberately NOT fixed to zero. Doing so is INFEASIBLE: the AF
-        capacity-persistence constraint reads
-            k_af[i,t] >= k_af[i,t-1] - maximum * (1 - y[i,t]),
-        and k_af[i,0] is pinned to the OBSERVED 2025 allocation, so forcing
-        k_af[i,t] = 0 requires (1 - y[i,t]) >= k_af[i,0]/maximum > 0, i.e. y = 0.
-        Every line that burned any AF in 2025 would be forced to shut down in 2030
-        purely as an artefact of the fixing. That is what made the first stage-1 run
-        report infeasible (reproduced, and confirmed by releasing k_af alone).
-        Leaving k_af free is also the CORRECT economics: the 2025 AF handling
-        capacity is already sunk, it costs nothing to leave standing (capex is
-        charged on af_add, O&M on af_supply), and stage 1 is about not building NEW
-        low-carbon capital.
+        Leave k_af free. Under inheritance, fixing it to zero would force all
+        lines with positive calibrated 2025 equipment to close. Under the reset
+        sensitivity, zero investment alone ensures zero future design.
         """
         mode = str(getattr(self.config, "PLANNING_MODE", "joint"))
         self._planning_mode = mode
@@ -472,10 +590,8 @@ class V4Model:
                 m.af_supply[i, t].fix(0)
                 m.af_add[i, t].fix(0)
         print(
-            "  [planning] stepwise STAGE 1: carbon target OFF; CCS off and no AF "
-            "burned or built for t>0 (k_af left free -- fixing it is infeasible "
-            "against capacity persistence, see the docstring); the fleet is chosen "
-            "on conventional resource cost only"
+            "  [planning] stepwise STAGE 1. Carbon target and CCS disabled. "
+            "No future AF burn or investment. AF design follows the inheritance setting."
         )
 
     def _production_constraints(self, m):
@@ -484,6 +600,23 @@ class V4Model:
         u_min = float(cfg.MIN_OPERATING_UTILIZATION)
 
         m.util_upper = Constraint(m.I, m.T, rule=lambda mm, i, t: mm.u[i, t] <= mm.y[i, t])
+
+        if self.data.get("high_load_settings"):
+            add_operating_cost_curve(m, self.cap, after, self.data["high_load_settings"])
+
+        calendar = self.data.get("seasonal_capacity_limits", {})
+        if calendar:
+            members = {p: [i for i in self.I if self.province_map[i] == p] for p in self.P}
+            keys = [(p, t) for p in self.P for t in self.T if (p, self.years[t]) in calendar]
+            if not keys:
+                raise ValueError("No seasonal calendar entry matches the model fleet and years")
+
+            def calendar_limit(mm, p, t):
+                limit = calendar[p, self.years[t]]
+                return sum(self.cap[i] * (mm.u[i, t] - limit * mm.y[i, t])
+                           for i in members[p]) <= 0
+
+            m.seasonal_capacity = Constraint(keys, rule=calendar_limit)
 
         def utilization_lower(mm, i, t):
             if t == 0:
@@ -534,10 +667,38 @@ class V4Model:
                 after, rule=capacity_decline_period
             )
 
+        ordered = self.data.get("ordered_exit")
+        if ordered:
+            events = self.data.get("line_availability", {})
+            base = self.years[0]
+            self.ordered_opening_capacity = sum(
+                self.cap[i] for i in self.I
+                if i not in events or int(events[i]["confirmed_unavailable_by"][:4]) > base
+            )
+            def ordered_pace(mm, t):
+                opening = (self.ordered_opening_capacity if t == 1 else
+                           sum(self.cap[i] * mm.y[i, t - 1] for i in self.I))
+                return sum(self.cap[i] * mm.y[i, t] for i in self.I) >= (1 - ordered["fraction"]) * opening
+
+            m.ordered_exit_pace = Constraint(
+                [t for t in after if self.years[t] in ordered["years"]], rule=ordered_pace)
+
         for i in self.I:
             m.y[i, 0].fix(1)
             m.u[i, 0].fix(self.baseyear_utilization[i])
             m.close[i, 0].fix(0)
+
+        # y[0] represents activity in the calibrated calendar year. A line can
+        # have made clinker before its closure in that same year.
+        evidence = self.data.get("line_availability", {})
+        ineligible = [
+            (i, t) for i in self.I if i in evidence for t in after
+            if self.years[t] >= int(evidence[i]["confirmed_unavailable_by"][:4])
+        ]
+        if ineligible:
+            m.recorded_unavailability = Constraint(
+                ineligible, rule=lambda mm, i, t: mm.y[i, t] + mm.r[i, t] == 0
+            )
 
         m.operating_continuity = Constraint(
             m.I,
@@ -601,13 +762,34 @@ class V4Model:
         # PLANT_FIXED_OPERATING_COST. Measured binding rate before removal: 21.5% of
         # continuously-operating lines in 2030, 44.3% in 2045, 62.2% in 2050.
 
+    def technical_tsr_at(self, t):
+        central = float(self.config.AF_TECHNICAL_TSR_CEILING)
+        return float(self.data.get("_rcr_af_ceiling", central)) if t > 0 else central
+
+    def af_headroom_at(self, t):
+        central = float(self.config.AF_ACCESS_ALLOCATION_HEADROOM)
+        default = 1.0 if self.data.get("af_release_policy") in ("limited_v1", CELL_MATCH) else central
+        return float(self.data.get("_rcr_af_headroom", default)) if t > 0 else central
+
+    def af_shares_at(self, i, t):
+        if t == 0 and self.af_share_bio_base_year:
+            return (
+                self.af_share_bio_base_year.get(i, self.af_share_bio.get(i, 0.0)),
+                self.af_share_wst_base_year.get(i, self.af_share_wst.get(i, 0.0)),
+            )
+        return self.data.get("af_shares_by_year", {}).get(
+            (self.years[t], i), (self.af_share_bio.get(i, 0.0), self.af_share_wst.get(i, 0.0))
+        )
+
     def _af_constraints(self, m):
         """Alternative-fuel constraints: four layers (P0-2).
 
         (1) technical   af_supply <= theta * H[i,t]                   theta = 0.60
-        (2) allocation  af_supply <= kappa * (A_bio*share_bio + A_wst*share_wst)
+        (2) allocation  each fuel <= kappa * its province supply * its line share
+                      BASE YEAR ONLY since 2026-12-09 (AF_LINE_SHARE_CAP_FUTURE=False);
+                      the decision horizon relies on (4) and the cell network.
         (3) expansion   sum_i af_supply[t] <= sum_i af_supply[t-1] + phi * sum_i H[i,t]
-        (4) pool guard  sum_{i in p} af_supply <= province resource pool
+        (4) pool guard  sum_{i in p} af_supply <= province resource pool; both channels also conserve independently
 
         H[i,t] = h_i * (1 - EE_t) * cap_i * u[i,t] is the plant's own kiln heat
         demand (see __init__), used consistently here, in the expansion cap and in
@@ -626,8 +808,6 @@ class V4Model:
         """
         cfg = self.config
         after = [t for t in self.T if t > 0]
-        theta = float(cfg.AF_TECHNICAL_TSR_CEILING)
-        kappa = float(cfg.AF_ACCESS_ALLOCATION_HEADROOM)
         # Fraction of current-period national heat demand by which national AF energy
         # may grow in one period. NOT a percentage-point cap on the substitution rate.
         expansion = float(
@@ -642,12 +822,12 @@ class V4Model:
 
         # (1) technical ceiling — physical substitution potential of the kiln line
         def technical_actual(mm, i, t):
-            return mm.af_supply[i, t] <= theta * heat_demand(mm, i, t)
+            return mm.af_supply[i, t] <= self.technical_tsr_at(t) * heat_demand(mm, i, t)
         m.af_technical_actual = Constraint(m.I, m.T, rule=technical_actual)
 
         def technical_design(mm, i, t):
             # Design envelope on nameplate output at the plant's own intensity.
-            return mm.k_af[i, t] <= theta * h[i] * self.cap[i] * mm.y[i, t]
+            return mm.k_af[i, t] <= self.technical_tsr_at(t) * h[i] * self.cap[i] * mm.y[i, t]
         m.af_technical_design = Constraint(m.I, m.T, rule=technical_design)
         m.af_within_design = Constraint(
             m.I, m.T, rule=lambda mm, i, t: mm.af_supply[i, t] <= mm.k_af[i, t]
@@ -655,7 +835,7 @@ class V4Model:
 
         # Base-year shares. A scenario branch may deliberately reshape the
         # WITHIN-PROVINCE accessibility shares for the decision horizon (S3 swaps
-        # them to capacity weights), but the 2025 anchor is an OBSERVATION whose
+        # them to capacity weights), but the 2025 anchor is a calibration whose
         # af_supply is FIXED, and the loader built it against the ORIGINAL shares.
         # Re-using modified shares at t = 0 lets that fixed value violate its own cap
         # -- measured under S3: 29 of 1,572 plants, enough to make the run INFEASIBLE.
@@ -670,30 +850,25 @@ class V4Model:
         }
 
         # (2) accessibility allocation — share-weighted slice of the province pool
-        def access_shares(i, t):
-            """Plant accessibility shares for period t.
+        # 2026-12-09 author decision: layer (2) applies to the base year only.
+        # See config_v5.AF_LINE_SHARE_CAP_FUTURE. caps[i, 0] is still required
+        # below, because the calibrated 2025 bio/waste split is fixed from it.
+        cap_future = bool(getattr(cfg, "AF_LINE_SHARE_CAP_FUTURE", True))
+        cap_periods = [t for t in self.T if t == 0 or cap_future]
 
-            The base year uses the ORIGINAL shares (stashed by any scenario branch
-            that reshapes them), every later period uses the active shares.
-            """
-            if t == 0 and self.af_share_bio_base_year:
-                return (
-                    self.af_share_bio_base_year.get(i, self.af_share_bio.get(i, 0.0)),
-                    self.af_share_wst_base_year.get(i, self.af_share_wst.get(i, 0.0)),
-                )
-            return self.af_share_bio.get(i, 0.0), self.af_share_wst.get(i, 0.0)
+        def channel_caps(i, t):
+            key = self.province_map[i], self.years[t]
+            sb, sw = self.af_shares_at(i, t)
+            k = self.af_headroom_at(t)
+            return k * self.af_alloc_bio.get(key, 0.0) * sb, k * self.af_alloc_wst.get(key, 0.0) * sw
 
-        def access_cap(i, t):
-            province = self.province_map[i]
-            year = self.years[t]
-            sb, sw = access_shares(i, t)
-            return float(self.af_alloc_bio.get((province, year), 0.0)) * sb + float(
-                self.af_alloc_wst.get((province, year), 0.0)
-            ) * sw
-
-        def accessibility(mm, i, t):
-            return mm.af_supply[i, t] <= kappa * access_cap(i, t)
-        m.af_accessibility = Constraint(m.I, m.T, rule=accessibility)
+        caps = {(i, t): channel_caps(i, t) for i in self.I for t in cap_periods}
+        m.af_bio_access = Constraint(m.I, cap_periods, rule=lambda mm, i, t:
+                                     mm.af_bio[i, t] <= caps[i, t][0])
+        m.af_waste_access = Constraint(m.I, cap_periods, rule=lambda mm, i, t:
+                                       mm.af_supply[i, t] - mm.af_bio[i, t] <= caps[i, t][1])
+        m.af_waste_nonnegative = Constraint(m.I, m.T, rule=lambda mm, i, t:
+                                            mm.af_bio[i, t] <= mm.af_supply[i, t])
 
         # (3) national expansion rate limit
         def expansion_cap(mm, t):
@@ -718,6 +893,12 @@ class V4Model:
             <= float(self.province_af_pool.get((p, self.years[t]), 0.0)),
         )
 
+        m.af_province_bio = Constraint(m.P, m.T, rule=lambda mm, p, t:
+            sum(mm.af_bio[i, t] for i in province_members[p]) <= self.af_alloc_bio.get((p, self.years[t]), 0.0))
+        m.af_province_waste = Constraint(m.P, m.T, rule=lambda mm, p, t:
+            sum(mm.af_supply[i, t] - mm.af_bio[i, t] for i in province_members[p])
+            <= self.af_alloc_wst.get((p, self.years[t]), 0.0))
+
         for i in self.I:
             baseline = float(self.baseyear_af_supply.get(i, 0.0))
             m.af_supply[i, 0].fix(baseline)
@@ -734,7 +915,7 @@ class V4Model:
             baseline = float(self.baseyear_af_supply.get(i, 0.0))
             if baseline <= 0.0:
                 continue
-            cap = kappa * access_cap(i, 0)
+            cap = sum(caps[i, 0])
             if baseline > cap + 1e-6:
                 offenders.append((i, baseline, cap))
         if offenders:
@@ -742,41 +923,70 @@ class V4Model:
             raise ValueError(
                 "Base-year AF supply violates the accessibility cap at t=0 for "
                 f"{len(offenders)} plant(s); worst: plant {worst[0]} supply="
-                f"{worst[1]:.4f} > cap={worst[2]:.4f}. The 2025 anchor is an "
-                "observation and must be built against the SAME shares the t=0 "
+                f"{worst[1]:.4f} > cap={worst[2]:.4f}. The 2025 anchor is a "
+                "calibration and must be built against the SAME shares the t=0 "
                 "constraint uses. A scenario branch that reshapes the shares must "
                 "stash the originals in data['af_share_bio_base_year'] / "
                 "data['af_share_wst_base_year']."
             )
 
+        # With total burn fixed, a kiln's biomass is in [max(0, A-Wcap),
+        # min(A, Bcap)]. Those intervals must intersect the provincial bounds
+        # after summation. This is an exact two-fuel feasibility check.
+        base = self.years[0]
+        for province, members in province_members.items():
+            burn = [self.baseyear_af_supply.get(i, 0.0) for i in members]
+            minimum_bio = sum(max(0.0, a - caps[i, 0][1]) for i, a in zip(members, burn))
+            maximum_bio = sum(min(a, caps[i, 0][0]) for i, a in zip(members, burn))
+            lower = max(minimum_bio, sum(burn) - self.af_alloc_wst.get((province, base), 0.0))
+            upper = min(maximum_bio, self.af_alloc_bio.get((province, base), 0.0))
+            if lower > upper + 1e-6:
+                raise ValueError(f"{province} {base}: fixed AF burn cannot be split between fuels "
+                                 f"(biomass lower {lower:.6f} > upper {upper:.6f} ktce)")
+
+            if self.split_fuel_carbon:
+                # Identify the historical mix independently of horizon economics.
+                # Start with the same accessibility weights as the burn anchor;
+                # if the provincial bound binds, redistribute the difference
+                # according to each line's remaining feasible headroom.
+                allocation = [
+                    a * caps[i, 0][0] / sum(caps[i, 0]) if sum(caps[i, 0]) else 0.
+                    for i, a in zip(members, burn)]
+                observed = sum(allocation)
+                target = min(max(observed, lower), upper)
+                if abs(target - observed) > 1e-10:
+                    if target > observed:
+                        room = [min(a, caps[i, 0][0]) - v for i, a, v in zip(members, burn, allocation)]
+                    else:
+                        room = [v - max(0., a - caps[i, 0][1]) for i, a, v in zip(members, burn, allocation)]
+                    available = sum(room)
+                    if available <= 0:
+                        raise ValueError(f"{province}: no headroom for base-year fuel mix")
+                    allocation = [v + (target - observed) * r / available for v, r in zip(allocation, room)]
+                for i, biomass in zip(members, allocation):
+                    m.af_bio[i, 0].fix(max(0., biomass))
+
         def af_capacity_persistence(mm, i, t):
-            maximum = self.cap[i] * h[i] * theta
+            # Under the no-inheritance sensitivity the historical burn and
+            # calibrated equipment still stand, but confer no design in 2030.
+            if t == 1 and not self.inherit_af_design:
+                return Constraint.Skip
+            maximum = self.cap[i] * h[i] * self.technical_tsr_at(t - 1)
             return mm.k_af[i, t] >= mm.k_af[i, t - 1] - maximum * (1 - mm.y[i, t])
+
+        def af_capacity_addition(mm, i, t):
+            inherited = 0.0 if t == 1 and not self.inherit_af_design else mm.k_af[i, t - 1]
+            return mm.af_add[i, t] >= mm.k_af[i, t] - inherited
+
         m.af_capacity_persistence = Constraint(m.I, after, rule=af_capacity_persistence)
-        m.af_capacity_addition = Constraint(
-            m.I,
-            after,
-            rule=lambda mm, i, t: mm.af_add[i, t] >= mm.k_af[i, t] - mm.k_af[i, t - 1],
-        )
+        m.af_capacity_addition = Constraint(m.I, after, rule=af_capacity_addition)
 
     def _emission_constraints(self, m):
-        """Fuel and process CO2 on ONE heat-demand caliber (2026-09-13).
+        """Account for direct process and fossil fuel emissions.
 
-        E^F[i,t] = COAL_EF * ( H[i,t] - BETA_AF * A[i,t] )
-
-        H[i,t] = h_i * (1 - EE_t) * Q[i,t] is the plant's own kiln heat demand and
-        A[i,t] = af_supply[i,t] is AF energy substituted for coal at the same
-        efficiency. Because COAL_EF * H = plant_fuel_ef[i] * (1 - EE) * Q, the
-        first term is numerically identical to the old formulation, so only the AF
-        credit changes: it becomes COAL_EF * BETA_AF per tce of AF instead of
-        plant_fuel_ef[i] * (1 - EE) * BETA_AF / 0.105.
-
-        Why that matters: the old credit carried BOTH a plant-tier factor and an EE
-        factor, so the same physical tonne of AF displaced a different amount of CO2
-        depending on which plant burned it and on the year's energy-efficiency level.
-        The physical credit per tce substituted is a property of the fuel pair
-        (coal vs AF), not of the kiln's intensity, and must not be re-scaled by EE:
-        EE reduces the TOTAL heat demand, not the emissivity of the displaced fuel.
+        H is actual kiln heat demand after EE, in ktce/year. Split-fuel runs
+        displace fossil carbon by coal_EF × (beta_bio × B + beta_rdf × R).
+        Historical runs use their registered pooled factor on total AF.
         """
         cfg = self.config
         beta_af = float(cfg.BETA_AF)
@@ -790,9 +1000,11 @@ class V4Model:
         self._heat_demand = heat_demand
 
         def fuel_emission(mm, i, t):
-            return mm.co2_fuel[i, t] == coal_ef * (
-                heat_demand(mm, i, t) - beta_af * mm.af_supply[i, t]
-            )
+            avoided = beta_af * mm.af_supply[i, t]
+            if self.split_fuel_carbon:
+                avoided = (self.beta_rdf * mm.af_supply[i, t]
+                           + (self.beta_bio - self.beta_rdf) * mm.af_bio[i, t])
+            return mm.co2_fuel[i, t] == coal_ef * (heat_demand(mm, i, t) - avoided)
         m.fuel_emission = Constraint(m.I, m.T, rule=fuel_emission)
 
         def process_emission(mm, i, t):
@@ -807,6 +1019,38 @@ class V4Model:
             rule=lambda mm, i, t: mm.co2_total[i, t]
             == mm.co2_fuel[i, t] + mm.co2_process[i, t],
         )
+
+    def _storage_inventory(self, m, kind, by_sink):
+        """Retain at most the terminal cumulative constraint at each sink.
+
+        Nonnegative flows and time weights make all earlier prefixes redundant.
+        With rate caps, a fixed zero z implies zero gross capture and zero flow
+        on every outgoing arc. Only periods with a possible supplier can consume
+        the sink's inventory. Keep the terminal row if that bound is uncertain.
+        """
+        rate = self._storage_effective_rate[kind]
+        capacity = self._storage_effective_capacity[kind]
+        flow = getattr(m, f"f_p_{kind}")
+        weights = [self.period_weight[self.years[t]] for t in self.T]
+        if not all(np.isfinite(w) and w >= 0 for w in weights):
+            raise ValueError("Storage inventory requires finite nonnegative period weights")
+        exact_weights = [Fraction(w) for w in weights]
+
+        def terminal(mm, s, t):
+            limit = float(capacity.get(s, 0.0))
+            if self.config.USE_STORAGE_RATE_CONSTRAINT:
+                possible_years = sum(
+                    exact_weights[tau] for tau in self.T
+                    if any(not mm.z[i,tau].fixed or mm.z[i,tau].value != 0 for i in by_sink[s])
+                )
+                # Compare the actual floating-point input coefficients exactly.
+                if Fraction(float(rate.get(s, 0.0))) * possible_years <= limit:
+                    return Constraint.Skip
+            return sum(weights[tau] * sum(flow[i, s, tau] for i in by_sink[s])
+                       for tau in self.T) <= limit
+
+        setattr(m, f"{kind}_cumulative_cap",
+                Constraint(list(by_sink), [self.T[-1]], rule=terminal))
 
     def _ccs_constraints(self, m):
         cfg = self.config
@@ -865,11 +1109,33 @@ class V4Model:
             rule=lambda mm, i, t: mm.ccs_new_design[i, t]
             >= mm.k_ccs[i, t] - mm.k_ccs[i, t - 1],
         )
-        # Repair-20260914: physical streams share one capture efficiency;
-        # only fossil retained flow earns budget credit. See parameter record.
+        gate = cfg.CCS_ROLLOUT_PARAMS.get("min_capacity_td_by_period", {})
+        for i in self.I:
+            for t in self.T:
+                minimum = gate.get(self.years[t])
+                if minimum is not None and self.cap[i] < float(minimum) * cfg.CAPACITY_T_DAY_TO_KT_YR:
+                    m.z[i, t].fix(0)
+
+        if self.data.get("_no_ccs", False):
+            for i in self.I:
+                for t in self.T:
+                    m.z[i, t].fix(0)
+
+        # Prune impossible kiln-years before constructing mixture products.
+        if self.mixed_capture_intervals:
+            for i in self.I:
+                for t in after:
+                    if (m.y[i, t].fixed and m.y[i, t].value == 0) or (
+                            (i,t) in m.natural_retirement and self.same_site_renewal_period[i] is None):
+                        m.z[i, t].fix(0)
+        add_reconnections(self, m)
         bio_coef = float(self.af_biogenic_co2_per_tce)
         self._af_biogenic_co2_per_tce = bio_coef
-        if bio_coef > 0.0:
+        if self.split_fuel_carbon:
+            add_split_fuel_streams(self, m, efficiency)
+            if self.mixed_capture_intervals:
+                bind_mixture(self, m)
+        elif bio_coef > 0.0:
             add_carbon_streams(self, m, efficiency, bio_coef)
         else:
             m.captured_gross = Expression(
@@ -885,7 +1151,7 @@ class V4Model:
         # The single, sourced capture-fraction ceiling. A per-plant calendar ramp
         # (CCS_SCALE_LIMITS / capture_rollout) was removed on 2026-09-12: it bound
         # in 0 of 4,851 plant-periods and acted on the wrong object -- see config_v5.
-        # Applies to the BUDGET caliber: at most `efficiency` of the accounted CO2
+        # Applies only to fossil/process capture: at most efficiency of accounted CO2
         # can be removed. The gross flow is bounded separately, by the design
         # capacity above, because the biogenic part is not part of co2_total.
         m.capture_by_emission = Constraint(
@@ -899,18 +1165,6 @@ class V4Model:
             rule=lambda mm, i, t: mm.captured_gross[i, t]
             >= float(cfg.CCS_MIN_CAPTURE_LOAD) * mm.k_ccs[i, t],
         )
-
-        gate = cfg.CCS_ROLLOUT_PARAMS.get("min_capacity_td_by_period", {})
-        for i in self.I:
-            for t in self.T:
-                minimum = gate.get(self.years[t])
-                if minimum is not None and self.cap[i] < float(minimum) * cfg.CAPACITY_T_DAY_TO_KT_YR:
-                    m.z[i, t].fix(0)
-
-        if self.data.get("_no_ccs", False):
-            for i in self.I:
-                for t in self.T:
-                    m.z[i, t].fix(0)
 
         dsa_by_plant = {i: [] for i in self.I}
         eor_by_plant = {i: [] for i in self.I}
@@ -926,7 +1180,9 @@ class V4Model:
                 + sum(mm.f_p_eor[i, s, t] for s in eor_by_plant[i])
                 == mm.captured_gross[i, t]
             )
-        m.plant_flow_balance = Constraint(m.I, m.T, rule=plant_flow_balance)
+        if not self.split_fuel_carbon:
+            m.plant_flow_balance = Constraint(m.I, m.T, rule=plant_flow_balance)
+        # The split-fuel formulation enforces this identity by storage type.
 
         mt_to_kt = float(cfg.STORAGE_MT_TO_KT)
         rate_scale = float(cfg.STORAGE_RATE_SCALE)
@@ -984,21 +1240,8 @@ class V4Model:
                 <= float(eor_rate.get(s, 0.0)),
             )
 
-        def dsa_cumulative(mm, s, t):
-            return sum(
-                self.period_weight[self.years[tau]]
-                * sum(mm.f_p_dsa[i, s, tau] for i in dsa_by_sink[s])
-                for tau in self.T if tau <= t
-            ) <= float(dsa_capacity.get(s, 0.0))
-        m.dsa_cumulative_cap = Constraint(list(dsa_by_sink), m.T, rule=dsa_cumulative)
-
-        def eor_cumulative(mm, s, t):
-            return sum(
-                self.period_weight[self.years[tau]]
-                * sum(mm.f_p_eor[i, s, tau] for i in eor_by_sink[s])
-                for tau in self.T if tau <= t
-            ) <= float(eor_capacity.get(s, 0.0))
-        m.eor_cumulative_cap = Constraint(list(eor_by_sink), m.T, rule=eor_cumulative)
+        self._storage_inventory(m, "dsa", dsa_by_sink)
+        self._storage_inventory(m, "eor", eor_by_sink)
 
         # P1-2: only the retained share of EOR-bound CO2 counts as mitigation.
         # EOR returns produced CO2 to the reservoir, so gross injection is not net
@@ -1006,19 +1249,25 @@ class V4Model:
         # credit, only the mitigation credit is scaled (see config_v5 for the basis
         # discussion and sources).
         eor_retention = float(cfg.CCS_PARAMS.get("eor_storage_retention", 1.0))
-        m.net_emission = Constraint(
-            m.I,
-            m.T,
-            rule=lambda mm, i, t: mm.co2_net[i, t]
-            == mm.co2_total[i, t]
-            - sum(mm.fossil_flow_dsa[i, s, t] for s in dsa_by_plant[i])
-            - eor_retention * sum(mm.fossil_flow_eor[i, s, t] for s in eor_by_plant[i]),
-        )
+        def net_emission(mm, i, t):
+            if self.split_fuel_carbon:
+                eor = mm.treated_fossil[i, "eor", t] if (i, "eor", t) in mm.capture_segments else 0
+                retained = mm.captured[i, t] - (1 - eor_retention) * eor
+                if self.biomass_dsa_credit and (i, "dsa", t) in mm.capture_segments:
+                    retained += efficiency * self.phi_bio * mm.treated_bio[i, "dsa", t]
+            else:
+                retained = (sum(mm.fossil_flow_dsa[i, s, t] for s in dsa_by_plant[i])
+                            + eor_retention * sum(mm.fossil_flow_eor[i, s, t] for s in eor_by_plant[i]))
+            return mm.co2_net[i, t] == mm.co2_total[i, t] - retained
+        m.net_emission = Constraint(m.I, m.T, rule=net_emission)
 
     def _demand_and_target_constraints(self, m):
         cfg = self.config
 
-        if self.regional_demand_enabled:
+        if self.provincial_market:
+            self.provincial_market.install(self, m)
+            self._national_demand_balance_enabled = False
+        elif self.regional_demand_enabled:
             # P0-4 v3: replace the single national balance with a MARKET-NODE
             # balance. (1) and (2) together already conserve the national total,
             # so a separate national balance would be redundant and is
@@ -1030,18 +1279,17 @@ class V4Model:
                     * self.clinker_ratio_path[year]
                 )
                 target = self.dem_node_shares[year].get(int(j), 0.0) * national_kt
-                return sum(mm.f_dem[i, j, t] for i in self.dem_arcs_by_node[j]) == target
+                return sum(mm.f_dem_group[g, j, t] for g in self.deliveries.suppliers[j]) == target
 
             m.demand_node_balance = Constraint(m.DEM_NODE, m.T, rule=node_balance)
 
-            def plant_output_balance(mm, i, t):
-                # what a plant produces must be shipped somewhere
+            def group_output_balance(mm, g, t):
                 return (
-                    sum(mm.f_dem[i, j, t] for j in self.dem_arcs_by_plant[i])
-                    == self.cap[i] * mm.u[i, t]
+                    sum(mm.f_dem_group[g, j, t] for j in self.dem_arcs_by_plant[g])
+                    == sum(self.cap[i] * mm.u[i, t] for i in self.deliveries.members[g])
                 )
 
-            m.plant_output_balance = Constraint(m.I, m.T, rule=plant_output_balance)
+            m.group_output_balance = Constraint(list(self.deliveries.members), m.T, rule=group_output_balance)
             self._national_demand_balance_enabled = False
         else:
             def demand_balance(mm, t):
@@ -1054,6 +1302,8 @@ class V4Model:
         mode = str(cfg.EMISSION_TARGET_MODE).lower()
         if mode not in {"cumulative_budget", "milestone", "both", "none"}:
             raise ValueError(f"Unknown emission target mode: {mode}")
+        if self.capture_utility_case != "direct" and mode != "cumulative_budget":
+            raise ValueError("Capture utility sensitivities require cumulative_budget mode")
         cumulative_enabled = mode in {"cumulative_budget", "both"}
         milestone_enabled = mode in {"milestone", "both"}
 
@@ -1087,18 +1337,24 @@ class V4Model:
         self._cumulative_target = float(budget["cumulative_budget_kt_year"])
         self._terminal_2060_cap = float(budget["terminal_2060_cap_kt"])
         if cumulative_enabled:
+            def budget_emissions(t):
+                direct = sum(m.co2_net[i, t] for i in self.I)
+                if not self.capture_utility_intensity:
+                    return direct
+                # Utilities scale with physical throughput, before storage credit.
+                return direct + self.capture_utility_intensity * sum(
+                    m.captured_gross[i, t] for i in self.I)
+
             m.cumulative_budget = Constraint(
                 expr=sum(
-                    self.period_weight[self.years[t]]
-                    * sum(m.co2_net[i, t] for i in self.I)
+                    self.period_weight[self.years[t]] * budget_emissions(t)
                     for t in self.T
                 )
                 <= self._cumulative_target
             )
             terminal_t = self.years.index(2060)
             m.terminal_emission_cap = Constraint(
-                expr=sum(m.co2_net[i, terminal_t] for i in self.I)
-                <= self._terminal_2060_cap
+                expr=budget_emissions(terminal_t) <= self._terminal_2060_cap
             )
 
         milestones = {
@@ -1131,8 +1387,8 @@ class V4Model:
         """R6 terminal-value arm (registered 2026-09-14; derivation and guard in
         parameters/terminal_value_commitment_20260914.md).
 
-        Central mode "none" charges stock investments in full at the decision
-        year. Mode "annuity_consistent_guarded" charges only the within-horizon
+        The paper's host_service mode and "none" both book gross capex at
+        investment. Mode "annuity_consistent_guarded" charges only the within-horizon
         share of the asset's levelized cost:
             factor = A(min(L, end+1-y)) / A(L),  A(n) = sum_{k=0}^{n-1} (1+d)^-k
         which is the OSeMOSYS DM=1 / TIMES / MESSAGEix end-of-horizon factor.
@@ -1151,39 +1407,92 @@ class V4Model:
         if in_service < min_service or in_service >= life:
             return 1.0
         d = float(cfg.DISCOUNT_RATE)
+        if d == 0:
+            return in_service / life
         base = 1.0 - (1.0 + d) ** (-1.0)
         a_in = (1.0 - (1.0 + d) ** (-in_service)) / base
         a_full = (1.0 - (1.0 + d) ** (-life)) / base
         return a_in / a_full
 
+    def _af_purchase_delta(self, year, supply, bio):
+        """Reference-delivered procurement less displaced coal, in kCNY/year."""
+        cfg = self.config
+        coal = float(cfg.COAL_PRICE_SCHEDULE.get(year, cfg.COAL_PRICE))
+        settings = self.data.get("af_delivery_settings", {})
+        if year == 2025 or "bio_price_ratio" not in settings:
+            return (float(cfg.AF_FUEL_PRICE[year]) - coal) * supply
+        return coal * ((settings["bio_price_ratio"] - 1) * bio
+                       + (settings["rdf_price_ratio"] - 1) * (supply - bio))
+
+    @property
+    def capture_cost_parameters(self):
+        ccs = self.config.CCS_PARAMS
+        return {
+            "investment_CNY_per_tpa": ccs["capture_investment"],
+            "fixed_om_CNY_per_tpa_year": ccs.get("capture_fixed_om", 0.0),
+            "variable_om_CNY_per_gross_t": ccs["capture_om"],
+        }
+
+    def capture_operating_costs(self, ids, t, state=None):
+        """Annual fixed and variable capture costs in kCNY, before period weights."""
+        cfg = self.config
+        decline = cfg.CCS_COST_DECLINE_SCENARIOS[cfg.CCS_COST_DECLINE_CASE][self.years[t]]
+        fixed_rate = cfg.CCS_PARAMS.get("capture_fixed_om", 0.0) * decline
+        variable_rate = cfg.CCS_PARAMS["capture_om"] * decline
+        fixed = variable = 0.0
+        for i in ids:
+            scale = self.plant_ccs_om_multiplier[i]
+            if state is None:
+                design = self._solution_value("k_ccs", i, t)
+                gross = self._captured_gross_value(i, t)
+            else:
+                design = state.k_ccs[i, t]
+                gross = state.captured_gross[i, t]
+            fixed += fixed_rate * scale * design
+            variable += variable_rate * scale * gross
+        return fixed, variable
+
+    def _transport_storage_factor(self, year):
+        """Only the joint-learning scenario passes capture learning on to T&S."""
+        if not self.transport_storage_learning:
+            return 1.0
+        cfg = self.config
+        return float(cfg.CCS_COST_DECLINE_SCENARIOS[cfg.CCS_COST_DECLINE_CASE][year])
+
+    def _coal_cost_terms(self, t, utilization):
+        """Return the no-AF coal bill as its baseline and dispatch components.
+
+        Dispatch already charges deviations from the reference heat intensity.
+        Adding the mean once recovers each line's full post-EE heat cost. AF
+        purchases and displaced coal enter separately through the purchase delta.
+        """
+        cfg = self.config
+        year = self.years[t]
+        price = float(cfg.COAL_PRICE_SCHEDULE.get(year, cfg.COAL_PRICE))
+        factor = self.period_weight[year] * price * (1.0 - self.ee_path[year])
+        q = {i: self.cap[i] * utilization(i) for i in self.I}
+        if not getattr(cfg, "INCLUDE_DISPATCH_FUEL_COST", False):
+            return factor * sum(self.plant_heat_intensity[i] * q[i] for i in self.I), 0.0
+        baseline = factor * (self.fuel_ef_mean / self.coal_ef) * sum(q.values())
+        deviation = factor / self.coal_ef * sum(
+            (self.plant_fuel_ef[i] - self.fuel_ef_mean) * q[i] for i in self.I)
+        return baseline, deviation
+
     def _cost_components(self, mm, t):
         cfg = self.config
         year = self.years[t]
         weight = self.period_weight[year]
-        tce = float(cfg.TCE_PER_T_CLINKER)
         ccs = cfg.CCS_PARAMS
-        # P0-1: one decline curve for the whole CCS chain (Mao's alpha/beta are
-        # full-chain); the size effect is a continuous power law, and O&M now also
-        # carries a (weaker) size term.
-        decline = float(
-            cfg.CCS_COST_DECLINE_SCENARIOS[cfg.CCS_COST_DECLINE_CASE][year]
-        )
+        decline = self._transport_storage_factor(year)
         offshore_pipeline = float(cfg.OFFSHORE_PARAMS.get("pipeline_cost_factor", 1.0))
         offshore_storage = float(cfg.OFFSHORE_PARAMS.get("storage_cost_factor", 1.0))
 
         ccs_capex = self._terminal_charge_factor("ccs", year) * sum(
-            float(ccs["capture_investment"])
-            * decline
-            * self.plant_ccs_cost_multiplier[i]
-            * mm.ccs_new_design[i, t]
+            capture_unit_cost(self, i, t) * mm.ccs_new_design[i, t]
             for i in self.I
         )
-        ccs_opex = weight * float(ccs["capture_om"]) * decline * sum(
-            # O&M is a service cost of the flow the capture unit actually treats,
-            # i.e. the GROSS flow (2026-09-13). With AF_BIOGENIC_CO2_PER_TCE = 0 this
-            # equals `captured` and reproduces the previous behaviour.
-            self.plant_ccs_om_multiplier[i] * mm.captured_gross[i, t] for i in self.I
-        )
+        fixed_om, variable_om = self.capture_operating_costs(self.I, t, mm)
+        ccs_opex = weight * (fixed_om + variable_om)
         same_site_renewal_capex = self._terminal_charge_factor(
             "renewal", year
         ) * float(
@@ -1197,7 +1506,7 @@ class V4Model:
             * max(self.expiry_year[i] - year, 0)
             / max(float(cfg.PLANT_LIFETIME_YEARS), 1.0)
             * mm.close[i, t]
-            for i in self.I
+            for i in self.I if self.first_recorded_unavailable.get(i) != year
         )
 
         # AF cost on the model's own unit (2026-09-13): CNY per (tce/yr) of ADDED
@@ -1210,16 +1519,10 @@ class V4Model:
         af_opex = weight * float(cfg.AF_OM_CNY_PER_TCE) * sum(
             mm.af_supply[i, t] for i in self.I
         )
-        coal_price = float(cfg.COAL_PRICE_SCHEDULE.get(year, cfg.COAL_PRICE))
-        af_price = float(cfg.AF_FUEL_PRICE[year])
-        af_fuel_delta = weight * (af_price - coal_price) * sum(
-            mm.af_supply[i, t] for i in self.I
-        )
-        baseline_fuel = weight * coal_price * tce * sum(
-            self.cap[i] * mm.u[i, t] for i in self.I
-        )
+        af_fuel_delta = weight * self._af_purchase_delta(
+            year, sum(mm.af_supply[i, t] for i in self.I), sum(mm.af_bio[i, t] for i in self.I))
+        baseline_fuel, dispatch_fuel = self._coal_cost_terms(t, lambda i: mm.u[i, t])
 
-        # The same decline curve applies to transport and storage unit costs.
         pipeline_unit = (
             float(ccs["pipeline_investment"]) + float(ccs.get("pipeline_om", 0.0))
         ) * decline
@@ -1242,14 +1545,14 @@ class V4Model:
         # P0-4: clinker delivery to demand nodes. Distance is a parameter and the
         # loader has already resolved it into a segmented per-tonne-km rate, so the
         # term is linear. kt x CNY/t = kCNY, the same unit as every other component.
-        clinker_transport = (
+        product_transport = (
             weight * sum(
-                mm.f_dem[i, j, t] * self.dem_arc_cost_per_t[(i, j)]
-                for i, j in self.dem_arcs
-            )
-            if self.regional_demand_enabled
-            else 0.0
+                mm.f_dem_group[g, j, t] * self.dem_arc_cost_per_t[g, j]
+                for g, j in self.deliveries.arcs
+            ) if hasattr(self, "deliveries") else 0.0
         )
+        if self.provincial_market:
+            product_transport = weight * self.provincial_market.transport_cost(t, lambda p, r, t: mm.f_cement_eq[p, r, t])
         dsa_storage = weight * float(ccs["dsa_cost"]) * decline * sum(
             mm.f_p_dsa[i, s, t]
             * (offshore_storage if self.is_offshore.get(s, False) else 1.0)
@@ -1263,22 +1566,6 @@ class V4Model:
         eor_credit = -weight * float(ccs["eor_revenue"]) * sum(
             mm.f_p_eor[i, s, t] for i, s in self.ps_eor
         )
-        # Dispatch fuel cost, DEVIATION form: the omitted mean term
-        # (coal_price x ef_mean x D_t) is a known constant given the demand path,
-        # so charging only the deviation leaves the optimum unchanged while keeping
-        # the reported level comparable to v4. See config_v5 for the identity.
-        dispatch_fuel = 0.0
-        if bool(getattr(cfg, "INCLUDE_DISPATCH_FUEL_COST", False)):
-            coal_ef = float(getattr(cfg, "COAL_EF_TCO2_PER_TCE", 2.6604))
-            price = float(cfg.COAL_PRICE_SCHEDULE.get(year, cfg.COAL_PRICE))
-            dispatch_fuel = (
-                weight * price * (1.0 - float(self.ee_path[year])) / coal_ef
-                * sum(
-                    (self.plant_fuel_ef[i] - self.fuel_ef_mean)
-                    * self.cap[i] * mm.u[i, t]
-                    for i in self.I
-                )
-            )
         carbon = weight * float(self.data.get("_carbon_price", cfg.CARBON_PRICE)[year]) * sum(
             mm.co2_net[i, t] for i in self.I
         )
@@ -1306,19 +1593,31 @@ class V4Model:
             "dispatch_fuel": dispatch_fuel,
             "fuel": fuel,
             "transport": transport,
-            "clinker_transport": clinker_transport,
+            self.product_transport_cost_key: product_transport,
             "dsa_storage": dsa_storage,
             "eor_storage": eor_storage,
             "eor_revenue_credit": eor_credit,
             "milestone_slack_penalty": slack,
         }
+        if self.reconnect_fraction:
+            components["ccs_reconnection"] = reconnection_cost(self, t)
+        if t > 0 and self.data.get("high_load_settings"):
+            components["high_load_operating_cost"] = weight * sum(mm.high_load_cost[i, t] for i in self.I)
         if bool(cfg.INCLUDE_CARBON_COST_IN_OBJECTIVE):
             components["carbon"] = carbon
         diagnostics = {
             "fuel_baseline_coal": baseline_fuel,
             "af_fuel_delta": af_fuel_delta,
+            "ccs_fixed_opex": weight * fixed_om,
+            "ccs_variable_opex": weight * variable_om,
             "carbon": carbon,
         }
+        if t == self.T[-1] and self.terminal_service is not None:
+            components.update(self.terminal_service.components(self))
+        if self.fuel_freight is not None:
+            freight, detail = self.fuel_freight.costs(self, t)
+            components["af_freight_delta"] = freight
+            diagnostics.update(detail)
         return components, diagnostics
 
     def _objective(self, m):
@@ -1333,18 +1632,49 @@ class V4Model:
             sense=minimize,
         )
 
-    def solve(self, solver=None, options=None, mip_start=None):
+    def solve(self, solver=None, options=None, mip_start=None, af_seed_seconds=0,
+              af_project_channels=0, af_project_start=None, af_candidate_seconds=0,
+              af_candidate_start=None, af_candidate_checkpoint=None):
         opts = dict(self.config.SOLVER_OPTIONS)
         if options:
             opts.update(options)
         self._solver_options = dict(opts)
+        solver_name = str(solver or self.config.SOLVER).lower()
+        if af_candidate_start and not af_candidate_seconds:
+            raise ValueError("AF candidate reference requires a candidate time budget")
+        if af_project_channels:
+            if af_candidate_seconds or solver_name not in {"highs", "highspy"} or af_seed_seconds or mip_start:
+                raise ValueError("AF projection requires HiGHS and its own optional feasible start")
+            return self._solve_af_projection(opts, af_project_channels, af_project_start)
+        if mip_start and hasattr(self, "deliveries"):
+            mip_start = self.deliveries.project_start(mip_start, self.T)
         with tempfile.NamedTemporaryFile(suffix=".mps", delete=False) as file:
             mps_path = file.name
-        print("  [solver] Writing final model to MPS...")
-        self.model.write(mps_path, io_options={"symbolic_solver_labels": True})
-        solver_name = str(solver or self.config.SOLVER).lower()
+        try:
+            print("  [solver] Writing final model to MPS...")
+            self.model.write(mps_path, io_options={"symbolic_solver_labels": True})
+            if af_candidate_seconds:
+                from .af_candidate import solve_with_candidate
+                if af_seed_seconds:
+                    raise ValueError("Choose one AF start search")
+                return solve_with_candidate(self, mps_path, solver_name, opts, mip_start,
+                                            af_candidate_seconds, af_candidate_start, af_candidate_checkpoint)
+            return self._solve_file(mps_path, solver_name, opts, mip_start, af_seed_seconds)
+        finally:
+            Path(mps_path).unlink(missing_ok=True)
+
+    def _solve_file(self, mps_path, solver_name, opts, mip_start=None, af_seed_seconds=0, diagnostic=True):
+        mps_path = str(mps_path)
+        if af_seed_seconds and (solver_name != "gurobi" or not (
+                hasattr(self.model, "af_transfer") or hasattr(self.model, "routes"))):
+            raise ValueError("AF seeding requires a Gurobi transfer or full cell-matching model")
         if solver_name in {"highs", "highspy"}:
-            return self._solve_highs(mps_path, opts, mip_start)
+            return self._solve_highs(mps_path, opts, mip_start, diagnostic)
+        if solver_name == "copt":
+            from .copt_backend import solve_file
+            self._gm, self._solve_status, self._last_mip_start_applied = solve_file(mps_path, opts, mip_start)
+            return SimpleNamespace(solver=SimpleNamespace(status=self._solve_status,
+                                   termination_condition=self._solve_status), _objval=self._gm.ObjVal)
 
         import gurobipy as gp
 
@@ -1366,18 +1696,63 @@ class V4Model:
                 gm.setParam(key, setting)
         gm.setParam("OutputFlag", 1 if opts.get("tee", False) else 0)
         gm.setParam("DualReductions", 0)
+        if af_seed_seconds:
+            transfers = ([] if hasattr(self.model, "routes") else
+                         [v for v in gm.getVars() if v.VarName.startswith("af_transfer(")])
+            if not transfers and not hasattr(self.model, "routes"):
+                raise ValueError("No transfer variables found in the exported model")
+            params = {k: getattr(gm.Params, k) for k in
+                      ("TimeLimit", "SolutionLimit", "MIPFocus", "Heuristics", "FeasibilityTol", "IntFeasTol")}
+            if transfers:
+                upper = gm.getAttr("UB", transfers)
+                gm.setAttr("UB", transfers, [0.] * len(transfers))
+            gm.setParam("TimeLimit", af_seed_seconds)
+            gm.setParam("FeasibilityTol", 1e-9)
+            gm.setParam("IntFeasTol", 1e-9)
+            gm.setParam("SolutionLimit", 1)
+            gm.setParam("MIPFocus", 1)
+            gm.setParam("Heuristics", 0.5)
+            print("Seeking a feasible start with full cell matching" if not transfers else
+                  "Seeking a feasible static 1x start with zero AF transfers", flush=True)
+            gm.optimize()
+            seed = gm.getAttr("X") if gm.SolCount else None
+            self.af_seed_report = dict(seconds=gm.Runtime, limit=af_seed_seconds,
+                solution_count=gm.SolCount, status=gm.Status,
+                objective_kcny=gm.ObjVal if seed is not None else None,
+                transfer_variables=len(transfers))
+            if transfers:
+                gm.setAttr("UB", transfers, upper)
+            gm.update()
+            gm.reset()
+            for key, setting in params.items():
+                gm.setParam(key, setting)
+            if seed is not None:
+                gm.setAttr("Start", gm.getVars(), seed)
+                del seed
+                print("Submitted full feasible start for unrestricted optimization", flush=True)
+            else:
+                gm.setParam("MIPFocus", 1)
+                print("No seed incumbent. Searching the unrestricted model with MIPFocus=1", flush=True)
         gm.optimize()
         status_map = {
             2: "optimal",
             3: "infeasible",
             4: "infeasibleOrUnbounded",
             5: "unbounded",
+            6: "cutoff",
+            7: "iterationLimit",
+            8: "nodeLimit",
             9: "timeLimit",
-            11: "noSolution",
+            10: "solutionLimit",
+            11: "interrupted",
+            12: "numeric",
             13: "suboptimal",
+            15: "userObjectiveLimit",
+            16: "workLimit",
+            17: "memoryLimit",
         }
         status = status_map.get(gm.Status, "unknown")
-        if gm.Status == 3:
+        if gm.Status == 3 and diagnostic:
             try:
                 gm.computeIIS()
                 gm.write(mps_path.replace(".mps", "_iis.ilp"))
@@ -1385,7 +1760,6 @@ class V4Model:
                 print(f"  IIS computation failed: {exc}")
         self._gm = gm
         self._solve_status = status
-        os.unlink(mps_path)
 
         class Results:
             def __init__(self, current_status, objective):
@@ -1399,7 +1773,32 @@ class V4Model:
         objective = gm.ObjVal if gm.SolCount > 0 else None
         return Results(status, objective)
 
-    def _solve_highs(self, mps_path, opts, mip_start):
+    def _solve_af_projection(self, opts, channel_limit, start_path):
+        from .af_projection import solve_projection
+
+        if channel_limit < 1:
+            raise ValueError("AF projection requires a positive channel limit")
+        with tempfile.TemporaryDirectory() as tmp:
+            full = Path(tmp) / "full.mps"
+            self.model.write(str(full), io_options={"symbolic_solver_labels": True})
+            names, values, report = solve_projection(
+                self, full, Path(tmp) / "master.mps", _highs_options(opts), channel_limit, start_path
+            )
+        gap = report["gap"]
+        status = "noSolution" if values is None else "suboptimal"
+        if gap is not None and gap <= opts["MIPGap"]:
+            status = "optimal"
+        elif report["seconds"] >= opts["TimeLimit"]:
+            status = "timeLimit"
+        self._solve_status = status
+        self._gm = _HighsResultAdapter.from_projection(names, values, report, status)
+        self.af_projection_report = report
+        return SimpleNamespace(
+            solver=SimpleNamespace(status=status, termination_condition=status),
+            _objval=self._gm.ObjVal,
+        )
+
+    def _solve_highs(self, mps_path, opts, mip_start, diagnostic=True):
         import highspy
 
         highs = highspy.Highs()
@@ -1456,7 +1855,7 @@ class V4Model:
             highspy.HighsModelStatus.kHighsInterrupt: "interrupted",
         }
         status = status_map.get(model_status, "unknown")
-        if model_status == highspy.HighsModelStatus.kInfeasible:
+        if diagnostic and model_status == highspy.HighsModelStatus.kInfeasible:
             try:
                 highs.writeIisModel(mps_path.replace(".mps", "_iis.mps"))
             except Exception as exc:
@@ -1464,7 +1863,6 @@ class V4Model:
         self._gm = _HighsResultAdapter(highs, runtime)
         self._highs = highs
         self._solve_status = status
-        os.unlink(mps_path)
 
         class Results:
             def __init__(self, current_status, objective):
@@ -1478,15 +1876,33 @@ class V4Model:
         objective = self._gm.ObjVal if self._gm.SolCount > 0 else None
         return Results(status, objective)
 
-    def _solution_value(self, name, *indices):
-        variable_name = f"{name}(" + "_".join(str(index) for index in indices) + ")"
+    def _solution_value(self, name, *indices, raw=False):
+        # The MPS labeler encodes minus signs in regional external-market IDs as underscores.
+        variable_name = f"{name}(" + "_".join(str(index).replace("-", "_") for index in indices) + ")"
         variable = self._gm.getVarByName(variable_name)
         if variable is not None:
-            return self._snap_utilization(name, float(variable.X))
+            x = float(variable.X)
+            return x if raw else self._snap_utilization(name, x)
+        if name == "f_dem" and hasattr(self, "deliveries"):
+            i, j, t = indices
+            group = self.deliveries.origin[i]
+            flow = self._solution_value("f_dem_group", group, j, t)
+            members = self.deliveries.members[group]
+            if flow == 0 or len(members) == 1:
+                return flow
+            # Use the raw solver utilization to conserve shipments even for tiny
+            # numerical residuals; display rounding is applied elsewhere.
+            def output(k):
+                u = self._gm.getVarByName(f"u({k}_{t})")
+                level = float(u.X) if u is not None else value(self.model.u[k, t])
+                return self.cap[k] * max(0., level)
+            total = sum(output(k) for k in members)
+            return flow * output(i) / total if total else 0.
         try:
             component = getattr(self.model, name)[indices]
             if component.fixed:
-                return self._snap_utilization(name, float(value(component)))
+                x = float(value(component))
+                return x if raw else self._snap_utilization(name, x)
         except Exception:
             pass
         return 0.0
@@ -1511,6 +1927,9 @@ class V4Model:
         other's name.
         """
         captured = self._solution_value("captured", plant_id, t)
+        if self.split_fuel_carbon:
+            return captured + sum(split_fuel_biogenic_capture(self, plant_id, k, t)
+                                  for k in ("dsa", "eor"))
         if self.af_biogenic_co2_per_tce <= 0.0:
             return captured
         efficiency = float(
@@ -1542,40 +1961,17 @@ class V4Model:
         cfg = self.config
         year = self.years[t]
         weight = self.period_weight[year]
-        tce = float(cfg.TCE_PER_T_CLINKER)
         ccs = cfg.CCS_PARAMS
-        decline = float(
-            cfg.CCS_COST_DECLINE_SCENARIOS[cfg.CCS_COST_DECLINE_CASE][year]
-        )
+        decline = self._transport_storage_factor(year)
         offshore_pipeline = float(cfg.OFFSHORE_PARAMS.get("pipeline_cost_factor", 1.0))
         offshore_storage = float(cfg.OFFSHORE_PARAMS.get("storage_cost_factor", 1.0))
 
         ccs_capex = self._terminal_charge_factor("ccs", year) * sum(
-            float(ccs["capture_investment"])
-            * decline
-            * self.plant_ccs_cost_multiplier[i]
-            * self._solution_value("ccs_new_design", i, t)
+            capture_unit_cost(self, i, t) * self._solution_value("ccs_new_design", i, t)
             for i in self.I
         )
-        commercial_capture = sum(self._solution_value("captured", i, t) for i in self.I)
-        # Gross-flow basis, matching the objective (2026-09-14): with phi = 0 this
-        # equals `captured`; with phi > 0 the biogenic part travels through the
-        # capture unit too and must pay O&M. af_captured_energy is a Var, so its
-        # solution value is available directly.
-        bio_phi = float(getattr(self, "af_biogenic_co2_per_tce", 0.0))
-
-        def _captured_gross_value(i):
-            val = self._solution_value("captured", i, t)
-            if bio_phi > 0.0:
-                val += float(ccs.get("capture_efficiency", 0.90)) * bio_phi * (
-                    self._solution_value("af_captured_energy", i, t)
-                )
-            return val
-
-        ccs_opex = weight * float(ccs["capture_om"]) * decline * sum(
-            self.plant_ccs_om_multiplier[i] * _captured_gross_value(i)
-            for i in self.I
-        )
+        fixed_om, variable_om = self.capture_operating_costs(self.I, t)
+        ccs_opex = weight * (fixed_om + variable_om)
         same_site_renewal_capex = self._terminal_charge_factor(
             "renewal", year
         ) * float(
@@ -1589,17 +1985,16 @@ class V4Model:
             * max(self.expiry_year[i] - year, 0)
             / max(float(cfg.PLANT_LIFETIME_YEARS), 1.0)
             * self._solution_value("close", i, t)
-            for i in self.I
+            for i in self.I if self.first_recorded_unavailable.get(i) != year
         )
         af_add = sum(self._solution_value("af_add", i, t) for i in self.I)
         af_supply = sum(self._solution_value("af_supply", i, t) for i in self.I)
         af_capex = float(cfg.AF_INVESTMENT_CNY_PER_TCE) * af_add
         af_opex = weight * float(cfg.AF_OM_CNY_PER_TCE) * af_supply
-        coal_price = float(cfg.COAL_PRICE_SCHEDULE.get(year, cfg.COAL_PRICE))
-        af_price = float(cfg.AF_FUEL_PRICE[year])
-        af_fuel_delta = weight * (af_price - coal_price) * af_supply
-        production = sum(self.cap[i] * self._solution_value("u", i, t) for i in self.I)
-        baseline_fuel = weight * coal_price * tce * production
+        af_bio = sum(self._solution_value("af_bio", i, t) for i in self.I)
+        af_fuel_delta = weight * self._af_purchase_delta(year, af_supply, af_bio)
+        baseline_fuel, dispatch_fuel = self._coal_cost_terms(
+            t, lambda i: self._solution_value("u", i, t, raw=True))
 
         pipeline_unit = (
             float(ccs["pipeline_investment"]) + float(ccs.get("pipeline_om", 0.0))
@@ -1620,14 +2015,16 @@ class V4Model:
                 for i, s in self.ps_eor
             )
         )
-        clinker_transport = (
+        product_transport = (
             weight * sum(
                 self._solution_value("f_dem", i, j, t) * self.dem_arc_cost_per_t[(i, j)]
                 for i, j in self.dem_arcs
-            )
-            if self.regional_demand_enabled
-            else 0.0
+            ) if hasattr(self, "deliveries") else 0.0
         )
+        if self.provincial_market:
+            product_transport = weight * self.provincial_market.transport_cost(
+                t, lambda p, r, t: self._solution_value("f_cement_eq", p, r, t)
+            )
         dsa_storage = weight * float(ccs["dsa_cost"]) * decline * sum(
             self._solution_value("f_p_dsa", i, s, t)
             * (offshore_storage if self.is_offshore.get(s, False) else 1.0)
@@ -1641,18 +2038,6 @@ class V4Model:
         eor_credit = -weight * float(ccs["eor_revenue"]) * sum(
             self._solution_value("f_p_eor", i, s, t) for i, s in self.ps_eor
         )
-        dispatch_fuel = 0.0
-        if bool(getattr(cfg, "INCLUDE_DISPATCH_FUEL_COST", False)):
-            coal_ef = float(getattr(cfg, "COAL_EF_TCO2_PER_TCE", 2.6604))
-            price = float(cfg.COAL_PRICE_SCHEDULE.get(year, cfg.COAL_PRICE))
-            dispatch_fuel = (
-                weight * price * (1.0 - float(self.ee_path[year])) / coal_ef
-                * sum(
-                    (self.plant_fuel_ef[i] - self.fuel_ef_mean)
-                    * self.cap[i] * self._solution_value("u", i, t)
-                    for i in self.I
-                )
-            )
         carbon = weight * float(self.data.get("_carbon_price", cfg.CARBON_PRICE)[year]) * sum(
             self._solution_value("co2_net", i, t) for i in self.I
         )
@@ -1677,23 +2062,35 @@ class V4Model:
             "dispatch_fuel": dispatch_fuel,
             "fuel": fuel,
             "transport": transport,
-            "clinker_transport": clinker_transport,
+            self.product_transport_cost_key: product_transport,
             "dsa_storage": dsa_storage,
             "eor_storage": eor_storage,
             "eor_revenue_credit": eor_credit,
             "milestone_slack_penalty": slack,
         }
+        if self.reconnect_fraction:
+            components["ccs_reconnection"] = reconnection_cost(self, t, numeric=True)
+        if t > 0 and self.data.get("high_load_settings"):
+            components["high_load_operating_cost"] = weight * sum(self._solution_value("high_load_cost", i, t) for i in self.I)
         if bool(cfg.INCLUDE_CARBON_COST_IN_OBJECTIVE):
             components["carbon"] = carbon
         diagnostics = {
             "fuel_baseline_coal": baseline_fuel,
             "af_fuel_delta": af_fuel_delta,
+            "ccs_fixed_opex": weight * fixed_om,
+            "ccs_variable_opex": weight * variable_om,
             "carbon": carbon,
             "arm_external_rate": np.mean([
                 self.arm_path.get((province, year), 0.0) for province in self.P
             ]),
             "ee_external_rate": self.ee_path[year],
         }
+        if t == self.T[-1] and self.terminal_service is not None:
+            components.update(self.terminal_service.components(self, numeric=True))
+        if self.fuel_freight is not None:
+            freight, detail = self.fuel_freight.costs(self, t, numeric=True)
+            components["af_freight_delta"] = freight
+            diagnostics.update(detail)
         return components, diagnostics
 
     def get_results(self):
@@ -1705,12 +2102,18 @@ class V4Model:
         objective = float(self._gm.ObjVal)
         results = {
             "status": status,
-            "model_protocol": "final_v4_endogenous_capacity_af_ccs_direct_storage",
+            "line_availability": self.data.get("line_availability", {}),
+            "model_protocol": "v5_endogenous_capacity_af_ccs_direct_storage",
+            "af_allocation_accounting": "separate_bio_waste_v1",
             "total_cost": objective,
             "total_cost_kCNY": objective,
             "total_cost_CNY": objective * 1000.0,
             "cost_unit_note": "Model quantities are kt and unit costs are CNY/t; objective values are kCNY.",
             "cost_boundary": cfg.COST_BOUNDARY,
+            "cost_boundary_description": (
+                "Discounted modeled system cost. Includes retained capacity, turnover, deliveries, "
+                "AF and commercial CCS; coal and carbon terms follow the separately reported flags."
+            ),
             "include_full_fuel_cost_in_objective": bool(cfg.INCLUDE_FULL_FUEL_COST_IN_OBJECTIVE),
             "include_carbon_cost_in_objective": bool(cfg.INCLUDE_CARBON_COST_IN_OBJECTIVE),
             "demand_scenario": self.demand_scenario,
@@ -1783,13 +2186,15 @@ class V4Model:
             results["summary"][year] = {
                 "gross_co2_kt": gross,
                 "net_co2_kt": net,
+                "capture_utility_co2_kt": capture_gross * self.capture_utility_intensity,
+                "budget_co2_kt": net + capture_gross * self.capture_utility_intensity,
                 "net_co2_commercial_kt": net,
                 "captured_co2_kt": capture,
                 "commercial_captured_co2_kt": capture,
                 "captured_co2_gross_kt": capture_gross,
                 "captured_biogenic_co2_kt": max(capture_gross - capture, 0.0),
                 "observed_pilot_captured_co2_kt": observed,
-                "reported_capture_including_nonverified_pilots_kt": capture + observed,
+                "reported_capture_including_nonverified_pilots_kt": capture_gross + observed,
                 "n_plants_operating": int(sum(round(v) for v in y.values())),
                 "n_plants_positive_production": int(sum(v > 1e-8 for v in u.values())),
                 "n_plants_ccs": int(sum(round(v) for v in z.values())),
@@ -1801,7 +2206,7 @@ class V4Model:
                 "ccs_idle_capacity_kt": sum(
                     max(
                         self._solution_value("k_ccs", i, t)
-                        - self._solution_value("captured", i, t),
+                        - self._captured_gross_value(i, t),
                         0.0,
                     )
                     for i in self.I
@@ -1832,10 +2237,15 @@ class V4Model:
                 "avg_arm_cap": arm_average,
             }
 
-        cumulative_actual = sum(
+        direct_actual = sum(
             self.period_weight[year] * results["summary"][year]["net_co2_kt"]
             for year in self.years
         )
+        cumulative_actual = sum(
+            self.period_weight[year] * results["summary"][year]["budget_co2_kt"]
+            for year in self.years
+        )
+        terminal_actual = results["summary"][2060]["budget_co2_kt"]
         actual_reduction = 1 - cumulative_actual / self._cumulative_bau
         reference_actual_reduction = (
             1 - cumulative_actual / float(cfg.REFERENCE_CUMULATIVE_BAU_KT_YEAR)
@@ -1844,7 +2254,11 @@ class V4Model:
         results["cumulative_budget"] = {
             "enabled": self._cumulative_budget_enabled,
             "budget_case": self._carbon_budget_case,
-            "metric": "net_direct",
+            "metric": ("net_direct_plus_capture_utilities"
+                       if self.capture_utility_intensity else "net_direct"),
+            "capture_utility_case": self.capture_utility_case,
+            "capture_utility_tco2_per_t_captured": self.capture_utility_intensity,
+            "direct_actual_kt_year": direct_actual,
             "baseline": "fixed_d_medium_reference_bau",
             "reduction_target": self._cumulative_reduction_target,
             "reference_bau_kt_year": float(cfg.REFERENCE_CUMULATIVE_BAU_KT_YEAR),
@@ -1857,16 +2271,13 @@ class V4Model:
             "actual_reduction_vs_fixed_reference_bau": reference_actual_reduction,
             "slack_kt_year": max(cumulative_actual - self._cumulative_target, 0.0),
             "terminal_2060_cap_kt": self._terminal_2060_cap,
-            "terminal_2060_actual_kt": results["summary"][2060]["net_co2_kt"],
-            "terminal_2060_slack_kt": max(
-                results["summary"][2060]["net_co2_kt"] - self._terminal_2060_cap,
-                0.0,
-            ),
+            "terminal_2060_actual_kt": terminal_actual,
+            "terminal_2060_slack_kt": max(terminal_actual - self._terminal_2060_cap, 0.0),
             "bau_by_year_kt": self._bau_by_year,
             "bau_emission_factor_tco2_per_t_clinker": self._bau_emission_factor,
-            "bau_emission_factor_weighting": "observed_2025_plant_production",
+            "bau_emission_factor_weighting": "calibrated_2025_plant_production",
             "actual_by_year_kt": {
-                year: results["summary"][year]["net_co2_kt"] for year in self.years
+                year: results["summary"][year]["budget_co2_kt"] for year in self.years
             },
             "period_weights_years": dict(self.period_weight),
         }
@@ -1927,16 +2338,20 @@ class V4Model:
         # EXPENDITURE on mitigation measures, so it is now named as one. Dividing
         # it by cumulative abatement (kt) is a separate step the writer must do and
         # must label as such.
-        _C1_MEASURES = ("ccs_capex", "ccs_opex", "transport", "dsa_storage",
+        _C1_MEASURES = ("ccs_capex", "ccs_reconnection", "ccs_terminal_credit", "ccs_opex", "transport", "dsa_storage",
                         "eor_storage", "eor_revenue_credit", "early_retirement",
                         "af_capex", "af_opex")
-        _C2_TURNOVER = ("capacity_retention", "same_site_renewal_capex")
-        _C3_LOGISTICS = ("clinker_transport",)
-        _C4_DISPATCH = ("dispatch_fuel",)
+        _C2_TURNOVER = ("capacity_retention", "same_site_renewal_capex", "renewal_terminal_credit")
+        _C3_LOGISTICS = (self.product_transport_cost_key, "af_freight_delta")
+        _C4_DISPATCH = ("dispatch_fuel", "high_load_operating_cost", "fuel")
         _grouped = set(_C1_MEASURES) | set(_C2_TURNOVER) | set(_C3_LOGISTICS) | set(_C4_DISPATCH)
         _other = {k: v for k, v in component_totals.items() if k not in _grouped}
         _t1 = sum(component_totals.get(k, 0.0) for k in _C1_MEASURES)
         calibers = {
+            "component_groups": dict(measure_expenditure=_C1_MEASURES,
+                                     capacity_turnover_cost=_C2_TURNOVER,
+                                     market_logistics_cost=_C3_LOGISTICS,
+                                     dispatch_efficiency=_C4_DISPATCH, other=tuple(_other)),
             "measure_expenditure_kCNY": _t1,
             # Deprecated alias for pre-2026-09-13 scripts. Same number, misleading
             # name; retained so historical consumers do not silently read zero.
@@ -1954,6 +2369,7 @@ class V4Model:
         calibers["closure_check_kCNY"] = calibers["model_cost_kCNY"] - objective_check
         calibers["reported_total_kCNY"] = objective_check
         calibers["caliber_note"] = (
+            "CCS and renewal costs are net of terminal credits. "
             "measure_expenditure = CCS + CO2 transport/storage + AF + early "
             "retirement + EOR credit. This is EXPENDITURE on mitigation measures, "
             "NOT an incremental abatement cost: it is not differenced against a "
@@ -1961,8 +2377,8 @@ class V4Model:
             "offset. Dividing it by cumulative abatement to quote a unit cost is a "
             "separate step that must be labelled as such. "
             "capacity_turnover_cost = plant fixed operating cost + "
-            "same-site renewal capex; market_logistics_cost = clinker transport; "
-            "dispatch_efficiency = deviation-form fuel term. Sum closes to the "
+            f"same-site renewal capex; market_logistics_cost = {self.product_transport_cost_key} and AF freight deviation; "
+            "dispatch_efficiency includes dispatch, fuel purchases net of substitution and high-load costs. Sum closes to the "
             "reported total by construction (closure_check must be 0). "
             "Planning regret (C_S - C_J) is computed across the paired joint vs "
             "stepwise runs, not in a single run."
@@ -1975,36 +2391,24 @@ class V4Model:
         # (target - actual) is the economically informative quantity. Report both
         # separately and state which constraint binds.
         _cum_headroom = max(self._cumulative_target - cumulative_actual, 0.0)
-        _term_headroom = max(
-            self._terminal_2060_cap - results["summary"][2060]["net_co2_kt"], 0.0
-        )
+        _term_headroom = max(self._terminal_2060_cap - terminal_actual, 0.0)
         results["cumulative_budget"]["headroom_kt_year"] = _cum_headroom
         results["cumulative_budget"]["terminal_2060_headroom_kt"] = _term_headroom
-        results["cumulative_budget"]["binding_constraint"] = (
-            "cumulative_budget"
-            if _cum_headroom <= max(1.0, 1e-6 * abs(self._cumulative_target))
-            else ("terminal_2060_cap" if _term_headroom <= 1.0 else "neither")
-        )
+        binding = self._budget_binding(cumulative_actual, terminal_actual)
+        results["cumulative_budget"].update(binding)
         results["constraint_headroom"] = {
             "cumulative_budget_target_kt_year": self._cumulative_target,
             "cumulative_budget_actual_kt_year": cumulative_actual,
             "cumulative_budget_headroom_kt_year": _cum_headroom,
             "cumulative_budget_exceedance_kt_year": max(cumulative_actual - self._cumulative_target, 0.0),
             "terminal_2060_cap_kt": self._terminal_2060_cap,
-            "terminal_2060_actual_kt": results["summary"][2060]["net_co2_kt"],
+            "terminal_2060_actual_kt": terminal_actual,
             "terminal_2060_headroom_kt": _term_headroom,
-            "terminal_2060_exceedance_kt": max(
-                results["summary"][2060]["net_co2_kt"] - self._terminal_2060_cap, 0.0
-            ),
-            "binding_constraint": results["cumulative_budget"]["binding_constraint"],
+            "terminal_2060_exceedance_kt": max(terminal_actual - self._terminal_2060_cap, 0.0),
+            **binding,
             "note": (
-                "Both constraints are hard <=, so exceedance is 0 when feasible. "
-                "`binding_constraint` is derived from the realized headrooms, not "
-                "assumed: whichever headroom is at the tolerance binds. (Empirically "
-                "the converged B40 baseline binds the CUMULATIVE budget while the 2060 "
-                "endpoint cap stays slack by tens of thousands of kt -- but a "
-                "low-quality incumbent can bind the endpoint instead, so always read "
-                "the field rather than this note.)"
+                "Flags indicate proximity to each enabled cap at the reported incumbent. "
+                "Check exceedance independently. Proximity does not establish a shadow price."
             ),
         }
 
@@ -2067,12 +2471,66 @@ class V4Model:
             ),
         }
 
+        if self.fuel_freight is not None:
+            results["af_freight_accounting"] = self.fuel_freight.metadata
         self._extract_flow_results(results)
+        if self.data.get("seasonal_capacity_limits"):
+            calendar_rows = []
+            for p, t in self.model.seasonal_capacity:
+                year = self.years[t]
+                limit = self.data["seasonal_capacity_limits"][p, year]
+                ids = [i for i in self.I if self.province_map[i] == p]
+                active = sum(self.cap[i] * self._solution_value("y", i, t) for i in ids)
+                output = sum(self.cap[i] * self._solution_value("u", i, t) for i in ids)
+                headroom = active * limit - output
+                if headroom < -max(1e-4, active * 1e-7):
+                    raise ValueError(f"Seasonal production limit exceeded in {p}, {year}")
+                calendar_rows.append(dict(province=p, year=year, fraction=limit,
+                                          operating_capacity_kt=active, output_kt=output,
+                                          headroom_kt=headroom))
+            results["seasonal_capacity"] = calendar_rows
         self._extract_plant_results(results)
+        if self.mixed_capture_intervals:
+            audit_mixture(self, results)
+        if self.fuel_freight is not None:
+            results["af_freight_shipments"] = self.fuel_freight.shipment_audit(self, results)
         self._extract_external_and_resource_results(results)
         self._extract_regional_demand_results(results)
         self._extract_capacity_decline_diagnostic(results)
+        if self.release_audit is not None:
+            results["af_release_ledger"] = self.release_audit(results)
+        if self.data.get("af_release_policy") == CELL_MATCH:
+            results["af_matching_ledger"] = {
+                f"{net.key[0]}/{net.key[1]}/{self.years[net.key[2]]}": net.audit(self, results)
+                for net in getattr(self.model, "cell_networks", ())
+            }
+        if self.release_audit is not None or self.data.get("af_release_policy") == CELL_MATCH:
+            for entries in results["af_resource_utilization"].values():
+                for year, row in entries.items():
+                    if int(year) != self.years[0]:
+                        for key in ("minimum_required_bio_ktce", "minimum_required_waste_ktce",
+                                    "separate_bio_pool_shortfall_ktce", "separate_waste_pool_shortfall_ktce"):
+                            row.pop(key, None)
+        from src_v5.results.accounting import finalize_accounting
+        finalize_accounting(self, results)
         return results
+
+    def _budget_binding(self, cumulative_actual, terminal_actual):
+        enabled = self._cumulative_budget_enabled
+        cum_tol = max(1.0, 1e-6 * abs(self._cumulative_target))
+        term_tol = 1.0
+        cum = enabled and abs(self._cumulative_target - cumulative_actual) <= cum_tol
+        term = enabled and abs(self._terminal_2060_cap - terminal_actual) <= term_tol
+        labels = {(True, True): "both", (True, False): "cumulative_budget",
+                  (False, True): "terminal_2060_cap", (False, False): "neither"}
+        return {"cumulative_binding": bool(cum), "terminal_2060_binding": bool(term),
+                "binding_constraint": labels[cum, term] if enabled else "disabled",
+                "cumulative_binding_tolerance_kt_year": cum_tol,
+                "terminal_2060_binding_tolerance_kt": term_tol}
+
+    @property
+    def product_transport_cost_key(self):
+        return "cement_equivalent_transport" if self.provincial_market else "clinker_transport"
 
     def _extract_regional_demand_results(self, results):
         """P0-4 v3 outputs: delivered market-node distances and provincial flows.
@@ -2082,6 +2540,9 @@ class V4Model:
         and the flows aggregated to provinces against the documented corridors
         (Guangxi->Guangdong, Anhui->Jiangsu/Zhejiang).
         """
+        if self.provincial_market:
+            self.provincial_market.extract(self, results)
+            return
         if not self.regional_demand_enabled:
             results["regional_demand"] = {"enabled": False}
             return
@@ -2151,6 +2612,8 @@ class V4Model:
             "transport_mode": self.dem_transport_mode,
             "n_market_nodes": len(self.dem_nodes),
             "n_arcs": len(self.dem_arcs),
+            "n_solver_arcs": len(self.deliveries.arcs),
+            "delivery_allocation": "within identical route profiles, proportional to kiln output",
             "per_period": per_period,
             "inter_provincial_flows_kt": results.get("inter_provincial_flows_kt", {}),
             "validation_target_km": [200.0, 300.0],
@@ -2185,6 +2648,17 @@ class V4Model:
                 "annualised_decline_rate": rate,
                 "inside_reference_band": bool(band[0] <= rate <= band[1]),
             }
+        if self.data.get("ordered_exit"):
+            records = []
+            rule = self.data["ordered_exit"]
+            for t in self.T[1:]:
+                year = self.years[t]
+                if year in rule["years"]:
+                    opening = self.ordered_opening_capacity if t == 1 else active[self.years[t - 1]]
+                    minimum = (1 - rule["fraction"]) * opening
+                    records.append(dict(year=year, opening_kt=opening, minimum_kt=minimum,
+                                        retained_kt=active[year], headroom_kt=active[year] - minimum))
+            results["ordered_exit_balance"] = records
         results["capacity_decline_diagnostic"] = {
             "note": (
                 "Policy-feasibility screen only. Observed 2016-2020 Chinese cement "
@@ -2359,6 +2833,23 @@ class V4Model:
                 "max_sink_rate_utilization": max_rate_util if bool(cfg.USE_STORAGE_RATE_CONSTRAINT) else None,
                 "max_sink_cumulative_utilization": max_cumulative_util,
             }
+            if self.split_fuel_carbon:
+                summary = results["summary"][year]
+                credited = sum(r["fossil_flow_kt"] * (float(cfg.CCS_PARAMS["eor_storage_retention"])
+                               if r["type"] == "EOR" else 1.) for r in rows)
+                diagnostic = transport_storage[year]
+                diagnostic["credited_fossil_storage_kt"] = credited
+                biomass_credit = 0.
+                if self.biomass_dsa_credit:
+                    biomass_credit = cfg.CCS_PARAMS["capture_efficiency"] * self.phi_bio * sum(
+                        self._solution_value("treated_bio", i, "dsa", t) for i in self.I
+                        if (i, "dsa", t) in self.model.capture_segments)
+                diagnostic["biomass_dsa_credit_kt"] = biomass_credit
+                diagnostic["direct_budget_gap_kt"] = (summary["gross_co2_kt"] - credited
+                                                      - biomass_credit - summary["net_co2_kt"])
+                for field in ("direct_budget_gap_kt", "flow_capture_gap_kt", "fossil_flow_capture_gap_kt"):
+                    if abs(diagnostic[field]) > 1e-4:
+                        raise ValueError(f"{year}: capture reconciliation failed: {field}={diagnostic[field]}")
         results["ccs_transport_storage"] = transport_storage
         results["co2_flow_routes"] = route_output
         results["storage_utilization"] = storage_output
@@ -2373,10 +2864,12 @@ class V4Model:
             for t, year in enumerate(self.years):
                 u = self._solution_value("u", i, t)
                 supply = self._solution_value("af_supply", i, t)
-                fuel = self.cap[i] * u * tce
+                heat = (self.plant_heat_intensity[i] * (1 - self.ee_path[year])
+                        if self.split_fuel_carbon else tce)
+                fuel = self.cap[i] * u * heat
                 x_af[year] = supply / fuel if fuel > 1e-9 else 0.0
-                uaf[year] = supply / max(self.cap[i] * tce, 1e-9)
-                k_af_rate[year] = self._solution_value("k_af", i, t) / max(self.cap[i] * tce, 1e-9)
+                uaf[year] = supply / max(self.cap[i] * heat, 1e-9)
+                k_af_rate[year] = self._solution_value("k_af", i, t) / max(self.cap[i] * (self.plant_heat_intensity[i] if self.split_fuel_carbon else tce), 1e-9)
             results["plants"][i] = {
                 "y": {year: int(round(self._solution_value("y", i, t))) for t, year in enumerate(self.years)},
                 "r": {year: int(round(self._solution_value("r", i, t))) for t, year in enumerate(self.years)},
@@ -2402,11 +2895,15 @@ class V4Model:
                     year: self._solution_value("af_supply", i, t)
                     for t, year in enumerate(self.years)
                 },
+                "af_bio_ktce": {year: self._solution_value("af_bio", i, t) for t, year in enumerate(self.years)},
+                "af_waste_ktce": {year: self._solution_value("af_supply", i, t) - self._solution_value("af_bio", i, t)
+                                  for t, year in enumerate(self.years)},
                 "co2_fuel": {year: self._solution_value("co2_fuel", i, t) for t, year in enumerate(self.years)},
                 "co2_process": {year: self._solution_value("co2_process", i, t) for t, year in enumerate(self.years)},
                 "co2_gross": {year: self._solution_value("co2_total", i, t) for t, year in enumerate(self.years)},
                 "co2_net_commercial": {year: self._solution_value("co2_net", i, t) for t, year in enumerate(self.years)},
                 "co2_net": {year: self._solution_value("co2_net", i, t) for t, year in enumerate(self.years)},
+                "captured_physical": {year: self._captured_gross_value(i, t) for t, year in enumerate(self.years)},
                 "captured_commercial": {
                     year: self._solution_value("captured", i, t)
                     for t, year in enumerate(self.years)
@@ -2441,20 +2938,63 @@ class V4Model:
             members = [i for i in self.I if self.province_map[i] == p]
             af_resource[p] = {}
             for t, year in enumerate(self.years):
-                used = sum(self._solution_value("af_supply", i, t) for i in members)
+                flow = [self._solution_value("af_supply", i, t) for i in members]
+                used = sum(flow)
+                bio_used = sum(self._solution_value("af_bio", i, t) for i in members)
+                if year in self.data.get("af_national_pool", {}):
+                    af_resource[p][year] = dict(used_ktce=used, bio_used_ktce=bio_used,
+                                                waste_used_ktce=used-bio_used)
+                    continue
                 pool = float(self.province_af_pool.get((p, year), 0.0))
+                bio = float(self.af_alloc_bio.get((p, year), 0.0))
+                waste = float(self.af_alloc_wst.get((p, year), 0.0))
+                required_bio = required_waste = 0.0
+                cap_applied = t == 0 or bool(getattr(self.config, "AF_LINE_SHARE_CAP_FUTURE", True))
+                if cap_applied:
+                    kappa = self.af_headroom_at(t)
+                    for i, use in zip(members, flow):
+                        share_bio, share_waste = self.af_shares_at(i, t)
+                        required_bio += max(0.0, use - kappa * waste * share_waste)
+                        required_waste += max(0.0, use - kappa * bio * share_bio)
                 af_resource[p][year] = {
                     "used_ktce": used,
                     "pool_ktce": pool,
                     "utilization": used / pool if pool > 1e-9 else 0.0,
+                    "bio_used_ktce": bio_used,
+                    "waste_used_ktce": used - bio_used,
+                    "bio_pool_ktce": bio,
+                    "waste_pool_ktce": waste,
+                    "minimum_required_bio_ktce": required_bio,
+                    "minimum_required_waste_ktce": required_waste,
+                    "separate_bio_pool_shortfall_ktce": max(0.0, required_bio - bio),
+                    "separate_waste_pool_shortfall_ktce": max(0.0, required_waste - waste),
                 }
         results["af_resource_utilization"] = af_resource
+        if "af_national_pool" in self.data:
+            ledger = {}
+            for year, limits in self.data["af_national_pool"].items():
+                ledger[year] = {}
+                for fuel, label in (("bio", "bio"), ("wst", "waste")):
+                    used = sum(rows[year][label+"_used_ktce"] for rows in af_resource.values())
+                    limit = limits[fuel]
+                    if not np.isfinite(used) or used < -1e-4 or used > limit + 1e-4:
+                        raise ValueError(f"National {label} balance failed in {year}: {used} / {limit}")
+                    ledger[year][label+"_used_ktce"] = used
+                    ledger[year][label+"_pool_ktce"] = limit
+                    ledger[year][label+"_unused_ktce"] = limit-used
+            results["af_national_resource_utilization"] = ledger
+        source_pool = self.data.get("af_source_pool")
+        if "af_national_pool" in self.data:
+            source_pool = "national_shared"
+        elif self.data.get("af_release_policy") == "static":
+            source_pool = None
         results["ccs_learning"] = {
             year: {
                 "new_design_capacity_kt": sum(
                     self._solution_value("ccs_new_design", i, t) for i in self.I
                 ),
                 "selected_stage": "exogenous_maturity",
+                "transport_storage_multiplier": self._transport_storage_factor(year),
                 "time_capex_multiplier": float(
                     self.config.CCS_COST_DECLINE_SCENARIOS[
                         self.config.CCS_COST_DECLINE_CASE
@@ -2485,7 +3025,14 @@ class V4Model:
                 for year in self.years
             },
         }
+        accounting_settings = {
+            "capture_utility_case": self.capture_utility_case,
+            "capture_utility_tco2_per_t_captured": self.capture_utility_intensity,
+            "transport_storage_learning": self.transport_storage_learning,
+            "inherit_af_design": self.inherit_af_design,
+        }
         results["model_assumptions"] = {
+            **accounting_settings,
             "endogenous_modules": [
                 "plant_operation_exit_same_site_capacity_renewal",
                 "alternative_fuel_allocation_and_capacity",
@@ -2521,18 +3068,29 @@ class V4Model:
                 "with and without it"
             ),
             "af_technical_tsr_ceiling": float(self.config.AF_TECHNICAL_TSR_CEILING),
-            "af_access_allocation_headroom": float(
-                self.config.AF_ACCESS_ALLOCATION_HEADROOM
-            ),
+            "af_access_allocation_headroom": self.af_headroom_at(1),
+            "af_base_year_headroom": self.af_headroom_at(0),
+            "af_line_share_cap_future": bool(getattr(self.config, "AF_LINE_SHARE_CAP_FUTURE", True)),
+            "af_release_policy": self.data.get("af_release_policy", "static"),
+            "af_release_retained_mass_fraction": self.data.get("af_release_retained_mass_fraction"),
+            "af_source_pool": source_pool,
+            "af_cells_sha256": self.data.get("af_cells_sha256"),
+            "af_release_group_sha256": self.data.get("af_release_group_sha256"),
             "af_expansion_pp_per_period": float(self.config.AF_EXPANSION_PP),
             "ccs_cost_decline_case": str(self.config.CCS_COST_DECLINE_CASE),
             "ccs_minimum_operating_years": int(
                 self.config.CCS_MIN_OPERATING_YEARS
             ),
             "ccs_minimum_operating_period_definition": (
-                "each commercial CCS design-capacity addition must persist for "
-                "at least the configured commitment period"
+                "additional design capacity persists through the commitment period"
+                if self.config.CCS_MIN_OPERATING_YEARS
+                else "retirement permitted after investment, installed design persists on operating hosts"
             ),
+            "ccs_commitment_design": "installed capacity persistence with a separate modeled capture-load floor",
+            "ccs_commitment_enforcement_end_year": self.years[-1],
+            "ccs_original_host_remaining_life_screen": False,
+            "ccs_scale_proxy": ("standard no-AF line nameplate design for unit costs"
+                                if self.split_fuel_carbon else "fixed line nameplate gross-capture design bound"),
             "ccs_terminal_commitment_treatment": str(
                 self.config.CCS_TERMINAL_COMMITMENT_MODE
             ),
@@ -2552,9 +3110,9 @@ class V4Model:
             "source_sink_matching": "direct_plant_to_storage",
             # P0-4 v3 distributed market nodes
             "regional_demand_enabled": bool(self.regional_demand_enabled),
-            "demand_market_unit": "market_node",
-            "demand_market_node_count": int(len(self.dem_nodes)),
-            "demand_arc_count": int(len(self.dem_arcs)),
+            "demand_market_unit": "provincial_cement_equivalent" if self.provincial_market else "market_node",
+            "demand_market_node_count": len(self.provincial_market.names) if self.provincial_market else len(self.dem_nodes),
+            "demand_arc_count": len(self.provincial_market.arcs) if self.provincial_market else len(self.dem_arcs),
             "demand_transport_mode": self.dem_transport_mode,
             "same_site_renewal_window": str(
                 getattr(self.config, "SAME_SITE_RENEWAL_WINDOW", "first_after_expiry")
@@ -2576,7 +3134,7 @@ class V4Model:
                 )
             ),
             "cluster_role": "postprocessing_only",
-            "bau_emission_factor_weighting": "observed_2025_plant_production",
+            "bau_emission_factor_weighting": "calibrated_2025_plant_production",
             "observed_pilots_in_target_accounting": bool(
                 self.config.OBSERVED_PILOT_CCS_INCLUDE_IN_TARGET_ACCOUNTING
             ),
@@ -2592,19 +3150,31 @@ class V4Model:
                 out.append([None if upper == float("inf") else float(upper), float(rate)])
             return out
         results["effective_config"] = {
-            "carbon_flow_accounting_version": "treated_streams_v2" if self.af_biogenic_co2_per_tce > 0 else "fossil_only_v1",
-            "capture_stream_assumption": "annual_segments_with_variable_af_share" if self.af_biogenic_co2_per_tce > 0 else "not_applicable",
+            **accounting_settings,
+            "carbon_flow_accounting_version": "mixed_w5_v2" if self.mixed_capture_intervals else "split_streams_v1" if self.split_fuel_carbon else "treated_streams_v2" if self.af_biogenic_co2_per_tce > 0 else "fossil_only_v1",
+            "capture_stream_assumption": "uniform_kiln_year_one_storage_type" if self.mixed_capture_intervals else "annual_fuel_segments_by_storage_type" if self.split_fuel_carbon else "annual_segments_with_variable_af_share" if self.af_biogenic_co2_per_tce > 0 else "not_applicable",
             "market_input_provenance": self.data.get("market_input_provenance", {}),
             "model_input_sha256": self.data.get("model_input_sha256"),
             "model_code_sha256": self.data.get("model_code_sha256"),
+            "turnover_anchor_sha256": self.data.get("turnover_anchor_sha256"),
+            "af_eoy_allocation_sha256": self.data.get("af_eoy_allocation_sha256"),
+            "af_biomass_input_raster": self.data.get("af_biomass_input_raster"),
+            "af_delivery_settings": self.data.get("af_delivery_settings"),
+            "af_eoy_eligible_count": (len(self.data["af_eoy_eligible_ids"])
+                                      if "af_eoy_eligible_ids" in self.data else None),
+            "scenario_settings_sha256": self.data.get("scenario_settings_sha256"),
+            "af_technical_tsr_by_year": {str(y): self.technical_tsr_at(t) for t, y in enumerate(self.years)},
+            "af_access_headroom_by_year": {str(y): self.af_headroom_at(t) for t, y in enumerate(self.years)},
+            "high_load_settings": self.data.get("high_load_settings"),
+            "ordered_exit": self.data.get("ordered_exit"),
+            "seasonal_calendar": self.data.get("_rcr_calendar", "none"),
+            "capacity_renewal_late_screen": bool(self.data.get("_rcr_late_renewal", False)),
             "carbon_budget_case": str(self._carbon_budget_case),
             "emission_target_mode": str(self._emission_target_mode),
             # 2026-09-13: the remaining accounting switches the J/S pairing must
             # hold fixed. Without these in the dump, verify_pair_configs.py cannot
             # confirm they matched, and an unrecorded key is not agreement.
-            "cumulative_budget_metric": str(
-                getattr(self.config, "CUMULATIVE_BUDGET_METRIC", "net_direct")
-            ),
+            "cumulative_budget_metric": results["cumulative_budget"]["metric"],
             "demand_scenario": str(self.demand_scenario),
             "cost_boundary": str(self.config.COST_BOUNDARY),
             "include_carbon_cost_in_objective": bool(
@@ -2627,6 +3197,7 @@ class V4Model:
                 self.config.CCS_PARAMS.get("capture_efficiency", float("nan"))
             ),
             "ccs_cost_decline_case": str(self.config.CCS_COST_DECLINE_CASE),
+            "capture_cost_parameters": self.capture_cost_parameters,
             "ccs_min_operating_years": int(self.config.CCS_MIN_OPERATING_YEARS),
             "eor_revenue_cny_per_tco2": float(
                 self.config.CCS_PARAMS.get("eor_revenue", float("nan"))
@@ -2659,9 +3230,14 @@ class V4Model:
                 self.config, "MAX_CAPACITY_DECLINE_PER_PERIOD", None
             ),
             "af_technical_tsr_ceiling": float(self.config.AF_TECHNICAL_TSR_CEILING),
-            "af_access_allocation_headroom": float(
-                self.config.AF_ACCESS_ALLOCATION_HEADROOM
-            ),
+            "af_access_allocation_headroom": self.af_headroom_at(1),
+            "af_base_year_headroom": self.af_headroom_at(0),
+            "af_line_share_cap_future": bool(getattr(self.config, "AF_LINE_SHARE_CAP_FUTURE", True)),
+            "af_release_policy": self.data.get("af_release_policy", "static"),
+            "af_release_retained_mass_fraction": self.data.get("af_release_retained_mass_fraction"),
+            "af_source_pool": source_pool,
+            "af_cells_sha256": self.data.get("af_cells_sha256"),
+            "af_release_group_sha256": self.data.get("af_release_group_sha256"),
             # 2026-09-13: the caliber the AF constraints were actually built on, the
             # resulting per-plant heat intensities, and the two AF coefficients in
             # the model's own unit. Dumped so that a run cannot silently use a
@@ -2678,32 +3254,38 @@ class V4Model:
                 )
             ),
             "af_expansion_pp_per_period": float(self.config.AF_EXPANSION_PP),
-            "beta_af": float(self.config.BETA_AF),
+            "beta_af": None if self.split_fuel_carbon else float(self.config.BETA_AF),
+            **({"fuel_specific_carbon": {"beta_bio": self.beta_bio, "beta_rdf": self.beta_rdf,
+                                        "phi_bio": self.phi_bio, "phi_rdf": self.phi_rdf},
+                "baseyear_fuel_split": "calibrated_to_accessible_energy",
+                "route_carbon_composition": "uniform_kiln_year" if self.mixed_capture_intervals else "proportional_within_storage_type"}
+               if self.split_fuel_carbon else {}),
             "af_investment_cny_per_tce": float(
                 self.config.AF_INVESTMENT_CNY_PER_TCE
             ),
             "af_om_cny_per_tce": float(self.config.AF_OM_CNY_PER_TCE),
-            "af_biogenic_co2_per_tce": float(self.af_biogenic_co2_per_tce),
+            "af_biogenic_co2_per_tce": None if self.split_fuel_carbon else float(self.af_biogenic_co2_per_tce),
             "coal_ef_tco2_per_tce": float(self.coal_ef),
             "tce_per_t_clinker_legacy": float(self.config.TCE_PER_T_CLINKER),
             "terminal_truncation_window_years": int(
                 getattr(self.config, "TERMINAL_TRUNCATION_WINDOW_YEARS", 20)
             ),
             "demand_transport_mode": self.dem_transport_mode,
-            "demand_transport_segments": _seg(
+            "demand_market_unit": "provincial_cement_equivalent" if self.provincial_market else "market_node",
+            "demand_transport_segments": None if self.provincial_market else _seg(
                 getattr(self.config, "DEMAND_TRANSPORT_COST_SEGMENTS", ())
             ),
-            "demand_intra_province_treated_as_zero": False,
+            "demand_intra_province_treated_as_zero": bool(self.provincial_market),
             "regional_demand_enabled": bool(self.regional_demand_enabled),
-            "demand_market_node_count": int(len(self.dem_nodes)),
-            "demand_arc_count": int(len(self.dem_arcs)),
+            "demand_market_node_count": len(self.provincial_market.names) if self.provincial_market else len(self.dem_nodes),
+            "demand_arc_count": len(self.provincial_market.arcs) if self.provincial_market else len(self.dem_arcs),
             # Which market-layer build this run used. A different node/arc file is
             # a different spatial model, so a pair built on different builds is not
             # comparable (verify_pair_configs.py treats these as must-match).
-            "demand_market_node_file": str(
+            "demand_market_node_file": "demand_shares.csv" if self.provincial_market else str(
                 Path(str(getattr(self.config, "DEMAND_MARKET_NODE_FILE", ""))).name
             ),
-            "demand_market_arc_file": str(
+            "demand_market_arc_file": "routes.csv" if self.provincial_market else str(
                 Path(str(getattr(self.config, "DEMAND_MARKET_ARC_FILE", ""))).name
             ),
             # 2026-09-14: R6 terminal-value arm and storage-rate sensitivity keys.
@@ -2754,96 +3336,4 @@ class V4Model:
             ),
         }
 
-        # End-of-horizon treatment (checklist item 9, 2026-09-12; bias claim
-        # withdrawn and exposure quantified 2026-09-13; exposure caliber fixed
-        # 2026-09-14). Stock investments are charged ONCE in their decision year
-        # in the objective, so the exposure statistic must NOT carry a period
-        # weight. (Before 2026-09-14 the CCS arm multiplied by period_weight,
-        # inflating the reported exposure ~4-fold -- e.g. central_J 501.5 -> 117.3
-        # bn, 86.5% -> 20.2% of measure expenditure.) The direction of the
-        # end-of-horizon bias is NOT asserted: charging a near-horizon asset in
-        # full while its service is truncated over-costs late investment, but
-        # assigning no salvage value at all also removes the option value of
-        # waiting, and post-2060 commitments are simply unmodelled. Rather than
-        # argue the sign, report the exposure.
-        _tv_mode = str(getattr(self.config, "TERMINAL_VALUE_MODE", "none"))
-        _trunc_window = float(
-            getattr(self.config, "TERMINAL_TRUNCATION_WINDOW_YEARS", 20)
-        )
-        _last_year = self.years[-1]
-        _cutoff_year = _last_year - _trunc_window
-        _trunc_capex = {"ccs": 0.0, "renewal": 0.0}
-        _salvage_credited = {"ccs": 0.0, "renewal": 0.0}
-        for t in self.T:
-            year = self.years[t]
-            discount = 1.0 / (1.0 + float(self.config.DISCOUNT_RATE)) ** (year - self.years[0])
-            _nom_ccs = discount * float(
-                self.config.CCS_PARAMS["capture_investment"]
-            ) * sum(
-                self._solution_value("ccs_new_design", i, t) for i in self.I
-            )
-            _nom_renew = discount * float(
-                self.config.SAME_SITE_RENEWAL_COST_CNY_PER_T_ANNUAL_CAPACITY
-            ) * sum(self.cap[i] * self._solution_value("r", i, t) for i in self.I)
-            if year >= _cutoff_year:
-                _trunc_capex["ccs"] += _nom_ccs
-                _trunc_capex["renewal"] += _nom_renew
-            _salvage_credited["ccs"] += _nom_ccs * (
-                1.0 - self._terminal_charge_factor("ccs", year)
-            )
-            _salvage_credited["renewal"] += _nom_renew * (
-                1.0 - self._terminal_charge_factor("renewal", year)
-            )
-        _trunc_total = _trunc_capex["ccs"] + _trunc_capex["renewal"]
-        _measure_t1 = (
-            results.get("cost_calibers", {}).get("measure_expenditure_kCNY")
-            if isinstance(results.get("cost_calibers"), dict)
-            else None
-        )
-        results["horizon_terminal_treatment"] = {
-            "ccs_commitment_window_years": int(self.config.CCS_MIN_OPERATING_YEARS),
-            "ccs_commitment_enforced_within_horizon_only": True,
-            "declared_terminal_mode": str(self.config.CCS_TERMINAL_COMMITMENT_MODE),
-            "terminal_value_mode": _tv_mode,
-            "terminal_value_assigned_to_ccs": _tv_mode != "none",
-            "terminal_value_assigned_to_renewal": _tv_mode != "none",
-            "terminal_value_credited_kCNY": {
-                "ccs_capture_investment": _salvage_credited["ccs"],
-                "same_site_renewal": _salvage_credited["renewal"],
-                "total": _salvage_credited["ccs"] + _salvage_credited["renewal"],
-            },
-            "renewal_capex_charged_in_full_at_renewal": _tv_mode == "none",
-            "truncation_window_years": int(_trunc_window),
-            "truncation_cutoff_year": int(_cutoff_year),
-            "truncated_capex_discounted_kCNY": {
-                "ccs_capture_investment": _trunc_capex["ccs"],
-                "same_site_renewal": _trunc_capex["renewal"],
-                "total": _trunc_total,
-            },
-            "truncated_capex_caliber": (
-                "lump-sum (objective caliber): stock investments counted once at "
-                "their decision-year discounted value, WITHOUT period weights"
-            ),
-            "truncated_capex_share_of_measure_expenditure": (
-                _trunc_total / _measure_t1 if _measure_t1 and abs(_measure_t1) > 1e-9 else None
-            ),
-            "note": (
-                "Whether a terminal value is assigned depends on "
-                "terminal_value_mode (central: none; the R6 arm applies the "
-                "guarded annuity-consistent charge factor and reports the "
-                "credited amount in terminal_value_credited_kCNY). The CCS "
-                "minimum-operating commitment is enforced only within the "
-                "horizon (no post-2060 constraint or cost). The DIRECTION of "
-                "the end-of-horizon bias is not asserted: near-horizon assets "
-                "are charged in full while their service is truncated "
-                "(over-costing late investment), but the absence of salvage "
-                "value also removes the option value of waiting (under-costing "
-                "it), and post-2060 commitments are unmodelled. "
-                "`truncated_capex_discounted_kCNY` measures the exposure "
-                "directly -- the discounted CCS and renewal capital spent "
-                "inside the last `truncation_window_years`, in the objective's "
-                "lump-sum caliber -- so a robustness claim can be checked "
-                "against it instead of argued. Disclose this convention, and "
-                "this quantity, in Methods/SI."
-            ),
-        }
+        results["horizon_terminal_treatment"] = terminal_report(self, results)

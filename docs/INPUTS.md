@@ -1,55 +1,55 @@
-# Required external inputs
+# National model and input requirements
 
-No input data are included. Paths below are relative to this repository root and are an interface specification, not evidence that these files are publicly available. `scripts/check_inputs.py` tests the paths marked **required** below.
+## Time, units and decisions
 
-## Core solve (required)
+The 2025 calibration covers all lines that operated during the year. The 2030 opening stock excludes the 17 annual-only lines. Decisions occur at five-year nodes through 2060. The 2025 and 2060 endpoints each represent 2.5 years, with five years at interior nodes. The central case uses a 5% real discount rate in constant 2025 CNY. The model uses kt, ktce and thousand CNY internally. Some national analysis programs report CNY 100 million. Companion fields ending in `_bn` are in CNY billion.
 
-Read by `v5/model/src_v5/data_loader_v5.py` for every scenario.
+From 2030, the spatial model allows redistribution among eligible buyers within 50 km of a 5 km supply cell in the same province. Annual calibration uses separate rules. Clinker output and cement-equivalent trade enter the provincial market balance separately. The cumulative budget equals 60% of a constant-intensity reference. The 2060 ceiling is 10% of the unmitigated 2025 benchmark. See SI Sections S1–S3 for the definitions.
 
-| Path | Role |
+## Inputs to obtain separately
+
+Keep the repository-relative layout. A prepared study bundle contains more than raw plant records. The native runner checks the original manifest before executing.
+
+| Location | Contents |
 |---|---|
-| `data/model_input/plants/plant_data.xlsx` | Line IDs, names, province/city, capacity, coordinates and commissioning year |
-| `data/model_input/plants/1_source_cement.xlsx` | Source workbook with line-level emission factors |
-| `data/model_input/plants/plant_af_catchment.csv` | Plant-level AF catchment descriptors |
-| `data/model_input/plants/plant_location_tier.csv` | Retained descriptive location tier |
-| `data/model_input/plants/plant_data_corrections.csv` | Input correction provenance |
-| `data/model_input/plants/cluster_assignment.csv` | Descriptive source cluster assignment (post-processing only) |
-| `data/model_input/storage/storage_data_tif.csv` | Storage node capacities, coordinates and type attributes |
-| `data/model_input/storage/storage_texture_5km.csv` | Storage texture attribute |
-| `data/model_input/storage/cluster_sink_whitelist.csv` | Cluster–storage metadata (post-processing only) |
-| `data/model_input/regional/cement_output_2025.csv` | Observed provincial base-year production anchor |
-| `data/model_input/regional/scm_proxy.csv` | Provincial clinker-ratio inputs |
-| `data/model_input/regional/process_adjustment_path.csv` | Process-emission adjustments |
-| `data/model_input/regional/liao_provincial_baseline.csv` | Provincial baseline accounting |
-| `data/model_input/regional/af_biomass_supply.csv` | Provincial biomass pools |
-| `data/model_input/regional/af_waste_supply.csv` | Provincial waste pools |
-| `data/model_input/technology/external_technology_paths.csv` | Exogenous energy-efficiency, alternative-raw-material and CCS cost paths |
-| `data/model_input/technology/external_technology_path_sources.csv` | Technology-path source metadata |
-| `data/model_input/demand/cement_demand_scenarios_v4.xlsx` | Three demand pathways and their anchors |
+| `v5/data/fleet_revisions/20261204_w5_match50/` | Compiled line roster, annual and year-end cohorts, availability, calibrated output limits, fuel geometry and delivery settings. |
+| `model_input/` within that fleet | Plant characteristics and intensities, regional and technology paths, demand scenarios, sink capacity and injection rates. |
+| `validation/` within that fleet | `final_input_manifest.csv` and `final_input_validation_summary.json`. The manifest identifies files by relative path and digest. |
+| `v5/data/provincial_cement_market/` | Demand shares, directed routes and source tables. |
+| `data/raw/` and `v5/parameters/` | Source rasters, geography, parameter workbook and registration records required by the input manifest. |
+| Additional fleet directories | Alternate inventories, waste supply and geometry variants used by specific tests. |
 
-## Derived v5 layers (required)
+The frozen manifest also references development provenance files outside this national code release, including historical workflows and other integration modules. Obtain the complete matching validation bundle from the authors for a national replay. The input checker reports missing prerequisites and validates the native manifest when they are present. Do not disable these checks or rename a different set of inputs to match. The public code checksum list covers a separate scope.
 
-Built by `v5/model/preprocessing/`, then read by every solve.
+## Native execution
 
-| Path | Role | Built by |
-|---|---|---|
-| `v5/data/plant_af_access_corrected.csv` | Plant-level AF accessibility, corrected for population density and overlapping catchments | `build_plant_af_catchment.py` |
-| `v5/data/demand_market_nodes.csv` | The market nodes used by the optimization (~150, allocated per province by 2025 demand share) | `build_market_nodes.py` |
-| `v5/data/demand_market_arcs.csv` | The plant-to-market-node arc set with distances | `build_market_nodes.py` |
-| `v5/data/demand_nodes.csv` | Descriptive 50 km demand-node layer; input to the market-node build, not to a solve | `build_demand_nodes.py` |
+Install `requirements.txt` in a clean Python 3.13 environment. The study used COPT 8.0.7, Gurobi 12.0.3 and HiGHS for different stages. A national run requires adequate memory and an appropriate solver licence. The `--copt` route below requires COPT. Choose a new output directory.
 
-## Additional raw inputs, needed only to rebuild the derived layers
+```sh
+python -m pip install -r requirements.txt
+python scripts/check_inputs.py
+python v5/scenarios/run_rcr_revision.py --help
+```
 
-| Path | Role |
+After successful input validation, a native comparison can be launched with
+
+```sh
+python v5/scenarios/run_rcr_revision.py --case s5_ordered --case s5_neutral_ordered \
+    --case self_ordered --execute --copt --output output/central
+```
+
+The driver resolves dependencies before implementation. A fresh optimization may select another feasible reference or another near-optimal schedule. Use the frozen companion tables for the precise comparisons in the paper. The default native scenario suite and the full set of sensitivity experiments have different scopes.
+
+## Research archive programs
+
+In [the December national analysis directory](../v5/results/RCR_national_20261215/bin), use the following entry points to inspect each computation.
+
+| Question | Files |
 |---|---|
-| `data/raw/geography/中华人民共和国.geojson` | Land boundary used in offshore classification and node masking |
-| `data/raw/population/chn_pd_2020_1km_UNadj.tif` | Population raster for demand-node placement and AF accessibility |
-| `data/raw/biomass/bioenergy_s1_AFE_max.tif` | Bioenergy potential raster behind the AF accessibility table |
+| Which scenario was exported? | `cases.py`, `export_v5.py`, `extensions.py`, `further.py`, `external_validity.py`, `technical.py` |
+| How were sparse problems solved and original shipments checked? | `engine.py`, `network.py`, `origcheck.py`, `restore_integer.py` |
+| How were bounds certified? | `dualcheck.py`, `certify.py`, `site_tree.py`, `site_certificate.py`, `round_down.cpp`, `site_pricing.cpp` |
+| How were costs, physical flows and comparisons calculated? | `ledger.py`, `accounts.py`, `panel.py`, `coal_account.py`, `commitment_effects.py` |
+| How were near-optimal sets, fuel delivery and timing assessed? | `confirmed_rosters.py`, `policy_sets.py`, `physical_frontier.py`, `physical_timing.py`, `timing_assessment.py` |
 
-## Input validator and figure programs
-
-- `v5/model/validate_final_inputs.py` additionally fingerprints a private bundle: a coordinate review ledger, `data/model_input/plants/fusion_2025/coordinate_recheck_report_20260828.md`, `scripts/shared/apply_verified_plant_coordinates_20260828.py`, `scripts/v4/audit_verified_submission_batch_20260822.py` and a solver-protocol note. It raises `FileNotFoundError` when that bundle is absent.
-- The figure programs read solved results (`v5/results/formal_v1_20260914/`), the derived layers above, the 2025 fleet workbook, and figure-source tables extracted from those results: `v5/scenarios/rd_numbers_20260915/data02_*.csv` (written by `v5/scenarios/extract_rd_numbers_20260915.py`), `tmp/fig_restructure_20260919/fig3b_resource_conditions.csv` and `tmp/m2_analysis_20260918/m2_plant_metrics.csv` (written by the programs in `provenance/figure_input_prep/`). Two arc-certificate logs, `tmp/figS_20260919/check_arc_feasibility_d_medium.log` and `tmp/figS_20260919/screen_arc_economics.log`, supply printed captions in Supplementary Fig. S2 and are reproduced by the corresponding `v5/scenarios/` programs.
-- National map rendering requires `input/district.shp` with its `.dbf` and `.shx` components and any accompanying `.prj`/`.cpg` files.
-
-The model can generate solved outputs after valid inputs and a suitable solver licence are supplied. The post-processing programs must then use those outputs consistently, with no mixing of result runs or input versions; the paired-comparison tools in `v5/scenarios/` exist to make that check explicit. Author-supplied data, if obtained separately, retain their own terms; a software licence never grants rights to third-party datasets.
+These are selected research routines. Individual programs assume the original batch layout, including matrix exports, verified solution vectors, matching contracts, earlier reference runs, solver receipts and certificates. Some scripts write intermediate files or start solver jobs. Work on a fresh copy of the matching archive. The public synthetic example in [Verification](VERIFICATION.md) is independent of those files.

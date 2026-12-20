@@ -1,14 +1,13 @@
-# Direct dependencies of the released code, packaging environment 2026-09-22.
-pyomo==6.9.4
+# Analysis, figures, preprocessing and national model interfaces
+-r requirements-test.txt
+-r requirements-si.txt
 gurobipy==12.0.3
-numpy==2.3.2
-scipy==1.17.1
-pandas==2.3.2
-openpyxl==3.1.5
-geopandas==1.1.1
-shapely==2.1.1
-pyproj==3.7.2
-rasterio==1.5.0
+coptpy==8.0.7
 scikit-learn==1.8.0
-matplotlib==3.10.6
-Pillow==11.3.0
+geopandas==1.1.1
+frykit==0.8.1
+frykit-data==0.1.0
+pyogrio==0.11.1
+cartopy==0.25.0
+pyshp==3.1.6
+PyMuPDF==1.28.2

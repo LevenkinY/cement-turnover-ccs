@@ -9,6 +9,7 @@ import json
 import sys
 from pathlib import Path
 
+import numpy as np
 import pandas as pd
 
 
@@ -16,12 +17,20 @@ PROJECT_ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(PROJECT_ROOT / "v5" / "model"))
 
 from src_v5.provenance import validate_market_inputs
+from src_v5.provincial_market_inputs import DIRECTORY as PAPER_MARKET_DIR, load_market
 from src_v5.config_v5 import config
-from src_v5.data_loader_v5 import load_all
+from src_v5.fleet_inputs import (BIOMASS_MARKER, CELL_MATCH, DELIVERED_FLEETS, LOCAL_GEOMETRIES,
+                                W5_BIOMASS_RASTER, biomass_raster)
+from src_v5.data_loader_v5 import build_af_access_shares, build_baseyear_af_supply, load_all
 from src_v5.main import apply_scenario_modifications
+from src_v5.rcr_settings import apply_af_access_input, apply_af_allocation
 
 
-OUTPUT_DIR = PROJECT_ROOT / "v5" / "results" / "final_protocol_validation"
+OUTPUT_DIR = (
+    config.FLEET_REVISION_DIR / "validation"
+    if config.FLEET_REVISION_DIR is not None
+    else PROJECT_ROOT / "v5" / "results" / "final_protocol_validation"
+)
 
 
 def _sha256(path: Path) -> str:
@@ -30,6 +39,314 @@ def _sha256(path: Path) -> str:
         for chunk in iter(lambda: f.read(1024 * 1024), b""):
             digest.update(chunk)
     return digest.hexdigest()
+
+
+def check_w5_biomass(data, root, workbook, record):
+    raster = biomass_raster(root, config.DATA_RAW)
+    expected_sha = "65dc7de114353551648abfe42fb1773aaa8b33940ed6606b2cc9658ebfa67d46"
+    actual_sha = _sha256(raster)
+    record("wang_w5_spatial_source", actual_sha == expected_sha, actual_sha, expected_sha,
+           "Wang et al., Figshare 22269493 v1, biomass energy potential for all energy uses")
+    levels = pd.read_excel(workbook, sheet_name="bioScen").set_index("PingYing", verify_integrity=True)
+    supply = pd.read_csv(config.AF_BIOMASS_CSV).set_index("province_cn", verify_integrity=True)
+    ej = supply.province_en.map(levels.s5_AF_min_EJ)
+    share = data.get("af_delivery_settings", {}).get("bio_access_factor", 0.70)
+    record("wang_w5_province_supply",
+           set(supply.index) == set(data["plants"].province)
+           and np.allclose(ej, supply.bio_supply_ej_base, atol=1e-12, rtol=0)
+           and np.allclose(supply.bio_access_factor_base, share)
+           and np.allclose(ej * share, supply.bio_supply_ej_access_base, atol=1e-12, rtol=0),
+           float(ej.sum()), f"bioScen.s5_AF_min_EJ, one {share:.2f} access factor")
+    # 2026-12-04: the main scenario multiplies the static W5 pool by a province x
+    # category growth factor taken from Huang et al. (2026). Re-derive it here from
+    # the registered ratios and the CSV residue masses, independently of the loader.
+    growth_on = bool(getattr(config, "AF_BIOMASS_GROWTH_ENABLED", False))
+    ratios = dict(getattr(config, "AF_BIOMASS_GROWTH_2050_RATIO", {}) or {})
+    fallback = tuple(getattr(config, "AF_BIOMASS_GROWTH_NATIONAL_RATIO", (1.0, 1.0)))
+    lhv = dict(getattr(config, "AF_BIOMASS_CATEGORY_LHV_GJ_PER_T", {}) or {})
+    base_year = int(getattr(config, "AF_BIOMASS_GROWTH_BASE_YEAR", 2020))
+    horizon = int(getattr(config, "AF_BIOMASS_GROWTH_HORIZON_YEAR", 2050))
+    first_year = int(getattr(config, "AF_BIOMASS_GROWTH_FIRST_MODEL_YEAR", 2030))
+
+    def growth(province, year):
+        if not growth_on or year < first_year:
+            return 1.0
+        g_agri, g_forest = ratios.get(province, fallback)
+        e_agri = float(supply.loc[province, "agri_res_mt"]) * float(lhv["agri"])
+        e_forest = float(supply.loc[province, "fores_res_mt"]) * float(lhv["forest"])
+        weight = e_agri / (e_agri + e_forest)
+        step = min(1.0, max(0.0, (year - base_year) / float(horizon - base_year)))
+        return (weight * (1.0 + (float(g_agri) - 1.0) * step)
+                + (1.0 - weight) * (1.0 + (float(g_forest) - 1.0) * step))
+
+    errors = [abs(data["af_alloc_bio"][province, year]
+                   - amount * share * maturity * growth(province, year) * 1e6 / config.GJ_PER_TCE)
+              for year, maturity in config.AF_BIOMASS_ACCESS_MATURITY.items()
+              for province, amount in ej.items()]
+    record("wang_w5_runtime_pool", max(errors) < 1e-7, max(errors), "<1e-7 ktce per province/year")
+    record("biomass_growth_registered",
+           (not growth_on) or set(ratios) >= set(ej.index),
+           len(ratios), f"ratios for every pooled province (growth from {first_year})")
+    anchor = [abs(data["af_alloc_bio"][province, 2025]
+                  - amount * share * config.AF_BIOMASS_ACCESS_MATURITY[2025] * 1e6 / config.GJ_PER_TCE)
+              for province, amount in ej.items()]
+    record("biomass_growth_excludes_2025", max(anchor) < 1e-7, max(anchor),
+           "<1e-7 ktce: the 2025 anchor keeps the observed calibration")
+
+
+def check_cell_network(data, root, record):
+    """Recount 50 km neighbors from coordinates and reconcile both fuel coverages."""
+    from preprocessing.build_af_grid5 import xyz
+    from scipy.spatial import cKDTree
+
+    path = root / "af_cells.npz"
+    roster = data["plants"].set_index("plant_id")
+    cohort = roster.loc[list(data["af_eoy_eligible_ids"])]
+    coverage = json.loads((root / "af_provincial_coverage.json").read_text())["grid5km_50_50"]
+    valid = (_sha256(path) == data["af_cells_sha256"]
+             and data.get("af_release_retained_mass_fraction") is None)
+    counts = dict(bio=0, wst=0)
+    with np.load(path, allow_pickle=False) as arrays:
+        for name in ("model_roster.csv", "annual_and_year_end_cohorts.csv"):
+            valid &= str(arrays[name]) == _sha256(root / name)
+        valid &= float(arrays["road_factor"]) == 1.36
+        for p, group in cohort.groupby("province"):
+            points = arrays[p+"_xyz"]
+            src, dst, km = (arrays[p+"_"+col] for col in ("cell", "kiln", "km"))
+            targets = xyz(group.longitude, group.latitude)
+            indices = group.index.get_indexer(dst)
+            valid &= np.all(indices >= 0) and np.all(src >= 0) and np.all(src < len(points))
+            chord = np.linalg.norm(targets[indices] - points[src], axis=1)
+            valid &= np.allclose(km, 2*6371.*np.arcsin(chord/2)*1.36, atol=1e-7, rtol=0)
+            valid &= np.all((np.diff(src)>0) | ((np.diff(src)==0) & (np.diff(dst)>0)))
+            degree = cKDTree(targets).query_ball_point(
+                points, 2*np.sin(50/(2*6371.)), return_length=True)
+            valid &= np.array_equal(np.bincount(src[km<=68.+1e-9], minlength=len(points)),degree)
+            for fuel in counts:
+                share = arrays[p+"_"+fuel]
+                valid &= np.all(share>=0) and np.isclose(share.sum(),1.,atol=1e-10,rtol=0)
+                valid &= abs(share[degree>0].sum()-coverage[p+fuel]["covered_share"]) < 1e-9
+                counts[fuel] += int(degree[share>0].sum())
+    record("cell_matching", bool(valid), counts, "Full province denominator and all eligible 50 km routes")
+
+
+def check_release_groups(data, root, record):
+    """Reconstruct opening shares from every independent release entitlement."""
+    provinces = set(data["plants"].province)
+    province = data["plants"].set_index("plant_id").province.to_dict()
+    eligible = set(data["af_eoy_eligible_ids"])
+    matching = data.get("af_delivery_settings", {}).get("allocation_policy") == CELL_MATCH
+    expected_policy = CELL_MATCH if matching else "limited_v1"
+    record("working_af_release", data.get("af_release_policy") == expected_policy,
+           data.get("af_release_policy"), expected_policy, "Post-2025 national default")
+    geometries = ["150_50", "75_30"]
+    default_graph = data.get("af_delivery_settings", {}).get("future_geometry", "grid5km_150_50")
+    if default_graph in LOCAL_GEOMETRIES.values():
+        geometries.append(default_graph)
+    if data.get("af_source_pool"):
+        from src_v5.model.af_source_pool import POLICY
+        fraction = data.get("af_release_retained_mass_fraction")
+        if matching:
+            check_cell_network(data, root, record)
+        else:
+            record("release_retained_mass_fraction", fraction == 0.99, fraction, 0.99,
+                   "Within each real province/fuel channel, before annual pruning; opening shares intact")
+        geometries.extend(("grid5km_150_50", "grid5km_75_30"))
+        expected_pool = "individual_cells_5km" if matching else POLICY
+        record("pooled_fuel_map", data["af_source_pool"] == expected_pool and data["af_release_group_file"] == f"af_release_groups_{default_graph}.json",
+               data["af_release_group_file"], f"af_release_groups_{default_graph}.json", expected_pool)
+    coverage = None
+    if data.get("af_delivery_settings", {}).get("source_basis") == "province_all":
+        coverage = json.loads((root / "af_provincial_coverage.json").read_text())
+    for radius in geometries:
+        path = root / f"af_release_groups_{radius}.json"
+        groups = json.loads(path.read_text())
+        if coverage is not None and radius.startswith("grid5km_"):
+            freight = json.loads((root / f"af_freight_{radius}.json").read_text())
+            valid = (freight.get("source_basis") == "province_all" and freight["geometry"] == radius
+                     and freight["release_group_sha256"] == _sha256(path)
+                     and set(coverage[radius]) == set(groups) == set(freight["group_km"]))
+            for key, rows in groups.items():
+                entry = coverage[radius][key]
+                central = coverage["grid5km_150_50"][key]
+                share = sum(w for _, w in rows)
+                valid &= (entry["total_weight"] == central["total_weight"]
+                          and 0 <= share <= central["covered_share"] + 1e-9
+                          and abs(share - entry["covered_share"]) <= 1e-9
+                          and abs(share + entry["stranded_share"] - 1.) <= 1e-9)
+                cap = float(radius.split("_")[1 if key.endswith("bio") else 2]) * freight["road_factor"]
+                for (ids, _), km in zip(rows, freight["group_km"][key], strict=True):
+                    valid &= len(km) == len(ids) and all(0 <= d <= cap + 1e-6 for d in km)
+            record(f"province_full_mass_{radius}", bool(valid), len(groups),
+                   "All fuel channels conserve mass, shorter radii cannot increase coverage, freight matches")
+        reference = pd.read_csv(root / f"af_access_eoy_{radius}.csv").set_index("plant_id")
+        valid = set(groups) == {p + f for p in provinces for f in ("bio", "wst")}
+        maximum = 0.
+        for fuel, col in (("bio", "bio_share"), ("wst", "waste_share")):
+            reconstructed = dict.fromkeys(province, 0.)
+            for p in provinces:
+                seen = set()
+                rows = groups[p + fuel]
+                valid &= sum(w for _, w in rows) <= 1 + 1e-8
+                for members, weight in rows:
+                    group = frozenset(members)
+                    valid &= (bool(group) and len(group) == len(members) and group not in seen
+                              and np.isfinite(weight) and weight >= 0 and group <= eligible)
+                    seen.add(group)
+                    for i in members:
+                        valid &= province[i] == p
+                        reconstructed[i] += weight / len(members)
+            maximum = max(maximum, max(abs(val - reference.at[i, col]) for i, val in reconstructed.items()))
+            if radius == default_graph:
+                maximum = max(maximum, max(abs(val - data["af_share_" + fuel][i]) for i, val in reconstructed.items()))
+        record(f"release_groups_{radius}", valid and maximum < 1e-8, maximum, "<1e-8",
+               "All annual IDs; both fuels; group shares reproduce the start-of-horizon map")
+
+
+def check_af_future_reference(data, root, record):
+    """The decision-horizon reference haul must be reproducible from this geometry.
+
+    2026-12-09: reference_km stays the 2025 annual calibration anchor, while the
+    decision horizon is priced against reference_km_future, the province-pool
+    weighted mean road distance of the future geometry's own reachable arcs.
+    """
+    if data.get("af_release_policy") != CELL_MATCH:
+        return
+    geometry = data.get("af_delivery_settings", {}).get("future_geometry")
+    path = root / f"af_freight_{geometry}.json"
+    if not path.is_file():
+        return
+    raw = json.loads(path.read_text(encoding="utf-8"))
+    future = raw.get("reference_km_future")
+    record("af_future_reference_present", future is not None, bool(future),
+           "reference_km_future in the future-geometry freight file")
+    if future is None:
+        return
+    bio_radius, wst_radius = (int(x) for x in str(geometry).split("_")[-2:])
+    pools = {"bio": {p: v for (p, y), v in data["af_alloc_bio"].items() if y == 2025},
+             "wst": {p: v for (p, y), v in data["af_alloc_wst"].items() if y == 2025}}
+    worst = 0.0
+    with np.load(root / "af_cells.npz", allow_pickle=False) as arrays:
+        provinces = sorted({k[:-5] for k in arrays.files if k.endswith("_cell")})
+        for fuel, radius in (("bio", bio_radius), ("wst", wst_radius)):
+            means = {}
+            for p in provinces:
+                cells, km, share = arrays[p + "_cell"], arrays[p + "_km"], arrays[p + "_" + fuel]
+                ok = (share[cells] > 0) & (km <= raw["road_factor"] * radius + 1e-9)
+                w = share[cells][ok]
+                means[p] = float((w * km[ok]).sum() / w.sum()) if w.sum() > 0 else float("nan")
+            total = sum(pools[fuel].get(p, 0.0) for p in provinces)
+            expected = sum(means[p] * pools[fuel].get(p, 0.0) for p in provinces) / total
+            worst = max(worst, abs(expected - float(future[fuel])))
+    record("af_future_reference_reproducible", worst < 1e-6, worst, "<1e-6 km")
+
+
+def check_year_end_af(data, root, cohort, record):
+    """Independently compare both loaded future maps with the annual ownership ledger."""
+    plants = data["plants"]
+    province = plants.set_index("plant_id")["province"].sort_index()
+    members = cohort.loc[province.index, "year_end_production_candidate"]
+    fuel_keys = {"biomass": ("bio", "bio_share"), "waste": ("wst", "waste_share")}
+    radii = {(150, 50): "plant_af_access_corrected.csv", (75, 30): "af_access_75_30.csv"}
+    ledger = pd.read_csv(root / "af_access_eoy_balance.csv").set_index(
+        ["bio_radius_km", "waste_radius_km", "province", "fuel"], verify_integrity=True)
+    expected_groups = {(b, w, p, fuel) for b, w in radii for p in province.unique() for fuel in fuel_keys}
+    if set(ledger.index) != expected_groups:
+        raise ValueError("EOY AF ledger must cover both radii, every kiln province and both fuels")
+    if set(data["af_eoy_eligible_ids"]) != set(members.index[members]):
+        raise ValueError("Loaded AF allocation cohort differs from the year-end production register")
+
+    original_shares = build_af_access_shares(plants, pd.read_csv(root / radii[150, 50]))
+    anchor = build_baseyear_af_supply(
+        plants, data["baseyear_utilization"], *original_shares,
+        data["af_alloc_bio"], data["af_alloc_wst"], data["plant_emission_factors"], config.AF_ENERGY_CALIBER)
+    max_error = max(abs(value - data["baseyear_af_supply_ktce"][i]) for i, value in anchor.items())
+    record("af_eoy_preserves_annual_kiln_burn", max_error < 1e-8, max_error,
+           "Original calibrated 2025 fuel on every annual kiln, error < 1e-8 ktce")
+
+    for (b, w), annual_file in radii.items():
+        raw = pd.read_csv(root / annual_file).set_index("plant_id", verify_integrity=True)
+        annual = build_af_access_shares(plants, raw.reset_index())
+        path = root / f"af_access_eoy_{b}_{w}.csv"
+        future = pd.read_csv(path).set_index("plant_id", verify_integrity=True).sort_index()
+        if not future["province"].equals(province) or not future["year_end_production_candidate"].equals(members):
+            raise ValueError(f"{path.name} has a different annual roster or year-end cohort")
+        scenario = data.copy()
+        if data.get("af_delivery_settings"):
+            # This ledger describes native-grid quantities; prices use the 5 km graph.
+            from src_v5.data_loader_v5 import read_af_eoy_shares
+            scenario["af_share_bio"], scenario["af_share_wst"] = read_af_eoy_shares(
+                path, plants, data["af_eoy_eligible_ids"])
+        elif (b, w) != (150, 50) or data.get("af_source_pool"):
+            apply_af_access_input(scenario, path, None, config)
+        for n, (fuel, (key, column)) in enumerate(fuel_keys.items()):
+            before = pd.Series(annual[n]).reindex(province.index)
+            # Equal-share fallbacks calibrate the historical year only. A province
+            # with no mapped cells in this channel has no opening geographic rights.
+            raw_field = "bio_ktce" if fuel == "biomass" else "msw_ktce"
+            mapped = raw[raw_field].groupby(raw["province"]).sum()
+            before = before.where(province.map(mapped) > 0., 0.)
+            after = future[column]
+            balance = ledger.xs((b, w, fuel), level=("bio_radius_km", "waste_radius_km", "fuel"))
+            inherited = before[members].groupby(province[members]).sum().reindex(balance.index, fill_value=0.)
+            retained = after.groupby(province).sum().reindex(balance.index)
+            fractions = balance[["inherited_share", "reassigned_share", "stranded_share"]]
+            valid = (
+                np.isfinite(after).all() and np.isfinite(fractions).all().all()
+                and fractions.ge(-1e-10).all().all() and after.ge(0).all()
+                and after[~members].eq(0).all()
+                and (after[members] >= before[members] - 1e-8).all()
+                and np.allclose(inherited, balance.inherited_share, atol=1e-8, rtol=0)
+                and np.allclose(retained - inherited, balance.reassigned_share, atol=1e-8, rtol=0)
+                and np.allclose(retained + balance.stranded_share, 1., atol=1e-8, rtol=0)
+                and np.allclose(pd.Series(scenario[f"af_share_{key}"]).reindex(province.index), after,
+                                atol=1e-12, rtol=0)
+                and scenario[f"af_share_{key}_base_year"] == original_shares[n]
+            )
+            record(f"af_eoy_{b}_{w}_{fuel}", bool(valid),
+                   {"provinces": len(balance), "max_stranded_share": float(balance.stranded_share.max())},
+                   "Inherited + reassigned + stranded = 1 in each province; historical lines have zero future share")
+
+    # Strict and single-layer source models use the same physical annual anchor.
+    if data.get("af_release_policy") == CELL_MATCH:
+        national = data.copy()
+        apply_af_allocation(national, "national", config)
+        pools = national["af_national_pool"]
+        valid = set(pools) == set(config.T_LIST[1:])
+        for year, limits in pools.items():
+            for fuel in ("bio", "wst"):
+                total = sum(q[fuel] for (_, y), q in data["province_af_pool_channel"].items()
+                            if y == year)
+                valid &= abs(limits[fuel] - total) < 1e-7
+        record("s4_national_fuel_supply", bool(valid), 2 * len(pools), 2 * (len(config.T_LIST)-1),
+               "One independent national supply limit per future year and fuel")
+    # Check each economic weighting directly from the eligible line capacities.
+    for mode in ("strict", "plant_only", "province_only", "nominal_heat"):
+        scenario = data.copy()
+        apply_af_allocation(scenario, mode, config)
+        weights = plants.set_index("plant_id")["capacity"].reindex(province.index).where(members, 0.)
+        if mode == "nominal_heat":
+            weights *= pd.Series({i: v["fuel_ef"] / config.COAL_EF_TCO2_PER_TCE
+                                  for i, v in data["plant_emission_factors"].items()})
+        provincial = weights.groupby(province).sum()
+        equal_share = (weights / province.map(provincial).replace(0, np.nan)).fillna(0.)
+        valid = scenario["baseyear_af_supply_ktce"] == data["baseyear_af_supply_ktce"]
+        total_weight = weights.sum()
+        for n, (key, _) in enumerate(fuel_keys.values()):
+            share = f"af_share_{key}"
+            geographic = mode == "province_only" or data.get("af_release_policy") == CELL_MATCH
+            expected = pd.Series(data[share]).reindex(province.index) if geographic else equal_share
+            valid &= np.allclose(pd.Series(scenario[share]).reindex(province.index), expected, atol=1e-10, rtol=0)
+            valid &= scenario[share + "_base_year"] == original_shares[n]
+            original = pd.Series(data[f"af_alloc_{key}"])
+            actual = pd.Series(scenario[f"af_alloc_{key}"]).reindex(original.index)
+            national = original.groupby(level=1).sum()
+            pools = [v if year == config.BASE_YEAR or mode == "plant_only"
+                     else national[year] * provincial.get(p, 0.) / total_weight
+                     for (p, year), v in original.items()]
+            valid &= np.allclose(actual, pools, atol=1e-8, rtol=0.)
+        record(f"af_eoy_source_{mode}", bool(valid), len(data["af_eoy_eligible_ids"]),
+               "Future line shares and provincial channel pools match the year-end rule; annual anchor preserved")
 
 
 def _availability(plant_id, year, t_index, commission, cap_td, lifetime, base_year,
@@ -76,21 +393,76 @@ def main() -> int:
     market_provenance = validate_market_inputs(data, config)
     record("market_loaded_input_preflight", market_provenance.get("preflight") == "PASS",
            market_provenance.get("preflight"), "PASS", "Loaded nodes/arcs match requested files")
+    validate_paper_market = config.FLEET_REVISION_DIR is not None and config.FLEET_REVISION_DIR.name in DELIVERED_FLEETS
+    if validate_paper_market:
+        _, market_info = load_market(config.T_LIST)
+        error = market_info["max_tariff_error_cny_per_physical_t"]
+        record("provincial_market_delivered_physical_tariff", error <= 1e-6,
+               float(error), "max difference <= 1e-6 CNY/physical tonne")
+        record("provincial_market_input_preflight", market_info["preflight"] == "PASS",
+               market_info["market_sha256"], "31 provinces, all years, connected routes")
 
-    # 2026-08-22 fleet-scope ruling: 1,572 inherited clinker-line records after
-    # excluding one long-term-stopped line and one grinding-station record.
-    # See fusion_2025/verified_fleet_scope_exclusions_20260822.csv.
-    record("plant_count", len(plants) == 1572, len(plants), 1572)
+    plant_dir = config.DATA_INPUT / "plants"
+    roster = pd.read_excel(plant_dir / "plant_data.xlsx").set_index("id")
+    expected_ids = set(roster.index.astype(int))
+    expected_count = 1572 if config.FLEET_REVISION_DIR is None else len(roster)
+    record(
+        "plant_count",
+        len(plants) == expected_count and len(expected_ids) == expected_count
+        and set(plants["plant_id"].astype(int)) == expected_ids,
+        len(plants),
+        f"{expected_count} and exact roster IDs",
+    )
     record(
         "plant_id_unique",
         plants["plant_id"].is_unique,
         int(plants["plant_id"].nunique()),
         len(plants),
     )
-    coordinate_ledger_path = (
-        PROJECT_ROOT
-        / "data/model_input/plants/fusion_2025/verified_coordinate_corrections_20260828.csv"
-    )
+    coordinate_ledger_path = plant_dir / "fusion_2025/verified_coordinate_corrections_20260828.csv"
+    removals = set()
+    revised_coordinates = {}
+    if config.FLEET_REVISION_DIR is not None:
+        changes_path = config.FLEET_REVISION_DIR / "verified_fleet_changes.json"
+        changes = json.loads(changes_path.read_text(encoding="utf-8"))
+        removals = {entry["id"] for entry in changes["removals"]}
+        for entry in changes["updates"]:
+            if entry["field"] in {"longitude", "latitude"}:
+                revised_coordinates[entry["id"], entry["field"]] = entry["new"]
+        mismatch = [
+            f'{entry["id"]}:{entry["field"]}' for entry in changes["updates"]
+            if entry["id"] not in expected_ids
+            or roster.at[entry["id"], entry["field"]] != entry["new"]
+        ]
+        for entry in changes["additions"]:
+            line_id = entry["id"]
+            if line_id not in expected_ids or any(
+                roster.at[line_id, field] != entry[field]
+                for field in ("name", "province", "city", "capacity", "longitude", "latitude")
+            ) or roster.at[line_id, "year of commissioning"] != entry["year"]:
+                mismatch.append(f"{line_id}:addition")
+        mismatch.extend(f"{line_id}:removal" for line_id in removals & expected_ids)
+        record("fleet_revision_ledger_applied", not mismatch, mismatch, [])
+    if config.FLEET_REVISION_DIR is not None and (config.FLEET_REVISION_DIR / "annual_and_year_end_cohorts.csv").is_file():
+        root = config.FLEET_REVISION_DIR
+        cohort = pd.read_csv(root / "annual_and_year_end_cohorts.csv").set_index("line_id", verify_integrity=True)
+        historical = set(cohort.index[~cohort["year_end_production_candidate"]])
+        unavailable = data.get("line_availability", {})
+        boundary = {i for i, e in unavailable.items() if e["confirmed_unavailable_by"][:4] <= str(config.BASE_YEAR)}
+        record("annual_history_separate_from_year_end_fleet",
+               historical == boundary and set(cohort.index) == expected_ids,
+               {"annual": len(cohort), "history_only": len(historical), "year_end": len(cohort) - len(historical)},
+               "All annual roster IDs, year-end exceptions match dated unavailable IDs")
+        check_year_end_af(data, root, cohort, record)
+        check_release_groups(data, root, record)
+        check_af_future_reference(data, root, record)
+        if data.get("af_biomass_input_raster") == W5_BIOMASS_RASTER:
+            check_w5_biomass(data, root, config.DATA_RAW / "supplementary/Added/provin_stat_map.xlsx", record)
+        upper = data["baseyear_utilization_upper"]
+        rates = data["baseyear_utilization"]
+        record("baseyear_output_within_activity_windows",
+               set(upper) == expected_ids and all(0 <= rates[i] <= upper[i]+1e-8 for i in expected_ids),
+               sum(x < 1 for x in upper.values()), "All calibrated operating fractions within physical availability")
     coordinate_ledger = pd.read_csv(coordinate_ledger_path)
     coordinate_rows = coordinate_ledger[
         coordinate_ledger["action"].astype(str).str.startswith("CORRECT_TO")
@@ -108,32 +480,31 @@ def main() -> int:
     coordinate_mismatches = []
     for row in coordinate_rows.itertuples(index=False):
         plant_id = int(row.plant_id)
+        if plant_id in removals:
+            continue
         if plant_id not in plant_index.index:
             coordinate_mismatches.append(f"missing:{plant_id}")
             continue
-        if (
-            abs(float(plant_index.at[plant_id, "longitude"]) - float(row.new_longitude)) > 1e-6
-            or abs(float(plant_index.at[plant_id, "latitude"]) - float(row.new_latitude)) > 1e-6
-        ):
+        expected_longitude = revised_coordinates.get((plant_id, "longitude"), row.new_longitude)
+        expected_latitude = revised_coordinates.get((plant_id, "latitude"), row.new_latitude)
+        if (abs(float(plant_index.at[plant_id, "longitude"]) - expected_longitude) > 1e-6
+                or abs(float(plant_index.at[plant_id, "latitude"]) - expected_latitude) > 1e-6):
             coordinate_mismatches.append(str(plant_id))
+    n_coordinate_checks = (~coordinate_rows["plant_id"].astype(int).isin(removals)).sum()
     record(
         "verified_coordinates_applied_to_active_fleet",
         not coordinate_mismatches,
-        f"matched={57 - len(coordinate_mismatches)}/57",
-        "57/57",
+        f"matched={n_coordinate_checks - len(coordinate_mismatches)}/{n_coordinate_checks}",
+        f"{n_coordinate_checks}/{n_coordinate_checks} applicable rows",
         ";".join(coordinate_mismatches[:20]),
     )
 
-    plant_dir = PROJECT_ROOT / "data/model_input/plants"
     catchment = pd.read_csv(plant_dir / "plant_af_catchment.csv")
     tiers = pd.read_csv(plant_dir / "plant_location_tier.csv")
     clusters = pd.read_csv(plant_dir / "cluster_assignment.csv")
-    whitelist = pd.read_csv(
-        PROJECT_ROOT / "data/model_input/storage/cluster_sink_whitelist.csv"
-    )
-    expected_ids = set(plants["plant_id"].astype(int))
+    whitelist = pd.read_csv(config.DATA_INPUT / "storage/cluster_sink_whitelist.csv")
     derived_coverage_ok = all(
-        len(frame) == 1572
+        len(frame) == len(expected_ids)
         and frame["plant_id"].astype(int).is_unique
         and set(frame["plant_id"].astype(int)) == expected_ids
         for frame in (catchment, tiers, clusters)
@@ -146,7 +517,7 @@ def main() -> int:
             "location_tier": len(tiers),
             "cluster_assignment": len(clusters),
         },
-        "1,572 unique active plant IDs in each table",
+        f"{len(expected_ids)} unique active plant IDs in each table",
     )
     cluster_coordinates = clusters.set_index("plant_id")[["longitude", "latitude"]]
     max_cluster_coordinate_gap = max(
@@ -266,11 +637,19 @@ def main() -> int:
     record("p0_early_retirement_cost",
            abs(config.EARLY_RETIREMENT_REPLACEMENT_COST_CNY_PER_T_ANNUAL_CAPACITY - 17.0) <= 1e-9,
            config.EARLY_RETIREMENT_REPLACEMENT_COST_CNY_PER_T_ANNUAL_CAPACITY, 17.0)
-    record("p0_capture_investment",
-           abs(float(config.CCS_PARAMS["capture_investment"]) - 821.4) <= 1e-6,
-           float(config.CCS_PARAMS["capture_investment"]), 821.4)
-    record("p0_capture_om", abs(float(config.CCS_PARAMS["capture_om"]) - 445.5) <= 1e-6,
-           float(config.CCS_PARAMS["capture_om"]), 445.5)
+    paper_costs = data.get("af_delivery_settings", {}).get("source_basis") == "province_all"
+    expected_costs = (1500., 60., 325.) if paper_costs else (821.4, 0., 445.5)
+    for key, expected_cost in zip(("capture_investment", "capture_fixed_om", "capture_om"), expected_costs):
+        observed = float(config.CCS_PARAMS[key])
+        record("p0_" + key, abs(observed - expected_cost) <= 1e-6, observed, expected_cost)
+    if paper_costs:
+        rate = config.DISCOUNT_RATE
+        life = config.TERMINAL_VALUE_ASSET_LIVES["ccs"]
+        crf = rate / (1 - (1 + rate)**(-life)) if rate else 1 / life
+        annual = config.CCS_PARAMS["capture_investment"] * crf + config.CCS_PARAMS["capture_fixed_om"]
+        costs = [annual / load + config.CCS_PARAMS["capture_om"] for load in (.9, .5)]
+        record("ccs_reference_cost_by_load", bool(np.allclose(costs, [509.92, 657.86], rtol=0, atol=.005)),
+               costs, "Reference CNY/t captured at 90% and 50% load, before transport and storage")
     record("p0_ccs_decline_case_valid",
            str(config.CCS_COST_DECLINE_CASE) in config.CCS_COST_DECLINE_SCENARIOS,
            list(config.CCS_COST_DECLINE_SCENARIOS), str(config.CCS_COST_DECLINE_CASE))
@@ -289,7 +668,7 @@ def main() -> int:
            config.AF_ACCESS_ALLOCATION_HEADROOM, 2.0)
     record("p0_af_expansion_pp", abs(config.AF_EXPANSION_PP - 10.0) <= 1e-9,
            config.AF_EXPANSION_PP, 10.0)
-    record("p0_af_fuel_price_parity", config.AF_FUEL_PRICE is config.COAL_PRICE_SCHEDULE,
+    record("historical_af_fuel_price_parity", config.AF_FUEL_PRICE is config.COAL_PRICE_SCHEDULE,
            config.AF_FUEL_PRICE is config.COAL_PRICE_SCHEDULE, True)
     record("p0_af_investment", abs(config.AF_INVESTMENT - 83.0) <= 1e-9, config.AF_INVESTMENT, 83.0)
     record("p0_af_om", abs(config.AF_OM - 4.2) <= 1e-9, config.AF_OM, 4.2)
@@ -299,16 +678,82 @@ def main() -> int:
     record("p0_af_expansion_fraction_of_heat",
            abs(config.AF_EXPANSION_FRACTION_OF_HEAT - 0.10) <= 1e-12,
            config.AF_EXPANSION_FRACTION_OF_HEAT, 0.10)
+    expected_capex = 400. if config.REVIEWED_CELL_FLEET else 790.48
+    if config.REVIEWED_CELL_FLEET:
+        for label, options, expected_path in (
+                ("main", config.COAL_PRICE_SCHEDULE, [895] * 8),
+                ("rising", config.COAL_PRICE_CASES["rising"], [895, 962, 1012, 1076, 1139, 1202, 1266, 1329])):
+            values = [options[y] for y in config.T_LIST]
+            record("coal_tce_" + label, values == expected_path, values, expected_path)
+        record("constant_real_storage_prices", data.get("transport_storage_learning") is False,
+               data.get("transport_storage_learning"), False)
     record("p0_af_investment_per_tce",
-           abs(config.AF_INVESTMENT_CNY_PER_TCE - 790.48) <= 1e-9,
-           config.AF_INVESTMENT_CNY_PER_TCE, 790.48)
+           abs(config.AF_INVESTMENT_CNY_PER_TCE - expected_capex) <= 1e-9,
+           config.AF_INVESTMENT_CNY_PER_TCE, expected_capex)
     record("p0_af_om_per_tce", abs(config.AF_OM_CNY_PER_TCE - 40.0) <= 1e-9,
            config.AF_OM_CNY_PER_TCE, 40.0)
-    record("p0_beta_af_declared_grade_c", abs(config.BETA_AF - 0.55) <= 1e-12,
-           config.BETA_AF, 0.55)
-    record("p0_af_biogenic_co2_per_tce_central_zero",
-           abs(config.AF_BIOGENIC_CO2_PER_TCE) <= 1e-12,
-           config.AF_BIOGENIC_CO2_PER_TCE, 0.0)
+    if data.get("af_delivery_settings"):
+        expected = dict(beta_bio=1., beta_rdf=.50, phi_bio=3.223836, phi_rdf=1.3302,
+                        bio_lhv=14., rdf_lhv=12., bio_rate=1., rdf_rate=.80, bio_access_factor=.50)
+        active = data["af_delivery_settings"]
+        if active.get("source_basis") == "province_all":
+            expected.update(source_basis="province_all", bio_price_ratio=.95, rdf_price_ratio=.85)
+            if "mixed_capture_intervals" in active:
+                expected.update(mixed_capture_intervals=15, biomass_dsa_credit=True, ccs_reconnect_fraction=.05)
+                if active.get("allocation_policy") == CELL_MATCH:
+                    expected.update(allocation_policy=CELL_MATCH)
+                else:
+                    expected.update(release_first_period_fraction=.8, own_distance_bands=2)
+                radii = ["150_50", "75_30"]
+                if active.get("future_geometry"):
+                    root = config.FLEET_REVISION_DIR
+                    graph = LOCAL_GEOMETRIES.get(root.name.removesuffix("_exclude_1606"), active["future_geometry"])
+                    expected.update(future_geometry=graph)
+                    if active.get("allocation_policy") != CELL_MATCH:
+                        expected.update(release_site_exception=False)
+                    current = graph.removeprefix("grid5km_")
+                    radii.append(current)
+                    def profile(r):
+                        return json.loads((root / f"af_freight_grid5km_{r}.json").read_text())
+                    old, short, new = map(profile, radii)
+                    same = all(old[k] == new[k] for k in ("annual_km","reference_km","road_factor"))
+                    parents = [("wst", old)]
+                    if current == "75_50":
+                        parents.append(("bio", short))
+                    else:
+                        coverage = json.loads((root / "af_provincial_coverage.json").read_text())
+                        same &= all(entry["covered_share"] <= coverage["grid5km_75_30"][key]["covered_share"] + 1e-9
+                                    for key, entry in coverage[graph].items() if key.endswith("bio"))
+                    for fuel, parent in parents:
+                        for key in ("own_km", "group_km"):
+                            same &= all(v == parent[key][k] for k, v in new[key].items() if k.endswith(fuel))
+                        if active.get("allocation_policy") != CELL_MATCH:
+                            same &= new["own_band_km"][fuel] == parent["own_band_km"][fuel]
+                        def groups(suffix):
+                            groups = json.loads((root/f"af_release_groups_grid5km_{suffix}.json").read_text())
+                            return {k:v for k,v in groups.items() if k.endswith(fuel)}
+                        same &= groups(current) == groups("75_30" if fuel=="bio" else "150_50")
+                    record(f"af{current.split('_')[0]}_channels_unchanged_anchor",same,same,True)
+                else:
+                    expected.update(release_roster_sha256=_sha256(config.FLEET_REVISION_DIR / "model_roster.csv"))
+                for radius in (radii if active.get("allocation_policy") != CELL_MATCH else ()):
+                    geo = json.loads((config.FLEET_REVISION_DIR / f"af_freight_grid5km_{radius}.json").read_text())
+                    pairs = [(mean, *geo["own_band_km"][f][i]) for f, rows in geo["own_km"].items()
+                             for i, mean in rows.items()]
+                    error = max(abs(mean - (near + far)/2) for mean, near, far in pairs)
+                    record(f"equal_entitlement_bands_{radius}",
+                           error < 1e-8 and all(0 <= a <= b for _, a, b in pairs),
+                           error, "nonnegative ordered bands reproduce the original full-use mean in km")
+            record("central_ccs_commitment", config.CCS_MIN_OPERATING_YEARS == 0,
+                   config.CCS_MIN_OPERATING_YEARS, 0)
+        record("central_delivered_fuel_parameters", all(active.get(k) == v for k, v in expected.items()),
+               active, expected)
+    else:
+        record("p0_beta_af_declared_grade_c", abs(config.BETA_AF - 0.55) <= 1e-12,
+               config.BETA_AF, 0.55)
+        record("p0_af_biogenic_co2_per_tce_central_zero",
+               abs(config.AF_BIOGENIC_CO2_PER_TCE) <= 1e-12,
+               config.AF_BIOGENIC_CO2_PER_TCE, 0.0)
     record("p0_max_capacity_decline_per_period_none",
            config.MAX_CAPACITY_DECLINE_PER_PERIOD is None,
            config.MAX_CAPACITY_DECLINE_PER_PERIOD, None)
@@ -430,6 +875,7 @@ def main() -> int:
     route_counts = pd.Series([row[0] for row in all_routes]).value_counts()
     route_protocol = {
         "cap_per_plant": int(config.NEAREST_SINKS_PER_PLANT),
+        "extra_dsa_by_cost": int(config.EXTRA_DSA_BY_COST),
         "nearest_per_type": int(config.NEAREST_SINKS_PER_TYPE),
         "large_capacity_quota": int(config.HIGH_CAPACITY_SINKS_PER_PLANT),
         "compatibility_mirror": int(config.CCS_PARAMS["nearest_storages"]),
@@ -440,9 +886,11 @@ def main() -> int:
          and route_protocol["nearest_per_type"] == 3
          and route_protocol["large_capacity_quota"] == 2
          and route_protocol["compatibility_mirror"] == 8
-         and int(route_counts.max()) <= 8),
+         and config.EXTRA_DSA_BY_COST == (20 if config.REVIEWED_CELL_FLEET else 0)
+         and len(all_routes) == len({(i, j, k) for i, j, _, k in all_routes})
+         and int(route_counts.max()) <= 8 + config.EXTRA_DSA_BY_COST),
         {**route_protocol, "observed_max_routes": int(route_counts.max())},
-        "3 nearest/type + 2 high-capacity routes; deduplicated union capped at 8",
+        f"3 nearest/type + 2 high-capacity routes plus {config.EXTRA_DSA_BY_COST} cheapest injectable DSA, deduplicated",
     )
     record(
         "plant_sink_distance_limit",
@@ -567,6 +1015,22 @@ def main() -> int:
             reconstructed_2025_reference - config.REFERENCE_2025_DIRECT_EMISSIONS_KT
         ) <= 0.01
     )
+    variant_manifest = (config.FLEET_REVISION_DIR / "rcr_variant.json"
+                        if config.FLEET_REVISION_DIR is not None else None)
+    shared_reference = False
+    if variant_manifest is not None and variant_manifest.is_file():
+        variant = json.loads(variant_manifest.read_text())
+        parent = str(variant.get("shared_budget_reference", ""))
+        if parent not in {"20261203_w5_spatial", "20261123", "20261124_working", "20261129_w5", "20261201_w5_delivered", *LOCAL_GEOMETRIES}:
+            raise ValueError(f"Unregistered coverage sensitivity parent: {parent}")
+        parent_ref = config.FLEET_REVISION_DIR.parent / parent / "fleet_reference_bau.json"
+        shared_reference = (
+            config.FLEET_REVISION_DIR != parent_ref.parent
+            and variant.get("removed_model_ids") == [1606]
+            and 1606 not in expected_ids
+            and _sha256(config.FLEET_REVISION_DIR / parent_ref.name) == _sha256(parent_ref)
+        )
+        reference_alignment_ok = shared_reference
     record(
         "fixed_budget_reference_alignment",
         reference_alignment_ok,
@@ -578,7 +1042,9 @@ def main() -> int:
             "cumulative_bau_kt_year": config.REFERENCE_CUMULATIVE_BAU_KT_YEAR,
             "emissions_2025_kt": config.REFERENCE_2025_DIRECT_EMISSIONS_KT,
         },
-        "Fails if final demand or plant emission inputs change without re-basing the fixed budgets.",
+        ("The registered roster sensitivity preserves the working absolute policy budget."
+         if shared_reference else
+         "Fails if main fleet demand or emission inputs change without updating the fixed reference."),
     )
     # 2026-09-12 fuel-EF re-anchor: the 2021 source workbook keeps its original
     # three class constants plus one plant-specific outlier; the 2025 update is a
@@ -604,13 +1070,32 @@ def main() -> int:
         / 2.6604
         * 1000.0
     )
+    # The central inventory retains the 105 kgce/t calibration; the coverage
+    # sensitivity shares the central tier intensities and the absolute budget.
+    # An independent calculation uses the underlying nameplate tiers in the
+    # parent workbook, not loader-assigned or reconstructed production.
+    tier_rule = config.SOURCE_EF_TIER_RULE
+    def weighted_unscaled_heat(path):
+        caps = pd.read_excel(path)["capacity"].astype(float)
+        heats = caps.map(lambda k: tier_rule["tiers"][1 if k >= 4200 else 2 if k >= 2000 else 3]["fuel"] / 2.6604 * 1000)
+        return float(caps.dot(heats) / caps.sum())
+    active_heat = weighted_unscaled_heat(plant_dir / "plant_data.xlsx")
+    calibration_file = plant_dir / "plant_data.xlsx"
+    if shared_reference:
+        calibration_file = parent_ref.parent / "model_input/plants/plant_data.xlsx"
+    if config.FLEET_REVISION_DIR is not None and (config.FLEET_REVISION_DIR / "line_availability.csv").exists():
+        anchor_scale = 105.0 / weighted_unscaled_heat(calibration_file)
+        scale_ok = abs(config.SOURCE_FUEL_EF_REANCHOR_SCALE - anchor_scale) < 1e-8
+    else:
+        anchor_scale = .89299372
+        scale_ok = (abs(config.SOURCE_FUEL_EF_REANCHOR_SCALE - anchor_scale) < 1e-8
+                    and abs(weighted_unscaled_heat(calibration_file)*anchor_scale - 105) <= .05)
     record(
         "fuel_ef_reanchor_thermal_anchor",
-        abs(weighted_thermal - 105.0) <= 0.05,
-        round(weighted_thermal, 4),
-        105.0,
-        "Capacity-weighted thermal intensity of the active fleet at the 2025 re-anchored "
-        "level (= TCE_PER_T_CLINKER x 1000); coal factor 2.6604 tCO2/tce (Zhang et al. 2021, Table A.2).",
+        scale_ok and abs(weighted_thermal - active_heat * anchor_scale) < 1e-6,
+        {"kgce_per_t": round(weighted_thermal, 6), "factor": config.SOURCE_FUEL_EF_REANCHOR_SCALE},
+        {"active_tier_mix": round(active_heat * anchor_scale, 6), "calibration_fleet_target": 105.0},
+        "kgce/t. Uniform tier scaling re-anchors the central fleet, and is inherited by its coverage variant.",
     )
     # 2026-09-12: the active EE/ARM/CCR path case columns must exist in the
     # external technology path table (CCR high = slow-blending GB 175-2023 variant).
@@ -631,17 +1116,26 @@ def main() -> int:
     # ARM_ENDOGENOUS removed 2026-09-14 (dead constant); tombstone check.
     record("arm_external", not hasattr(config, "ARM_ENDOGENOUS"), hasattr(config, "ARM_ENDOGENOUS"), False,
            "ARM is exogenous; the dead ARM_ENDOGENOUS constant was removed on 2026-09-14.")
-    # R6 terminal-value arm registration checks (2026-09-14).
+    from src_v5.model.terminal_service import remaining_share
     _tv_mode = str(getattr(config, "TERMINAL_VALUE_MODE", "none"))
+    expected_tv = "host_service" if data.get("af_delivery_settings", {}).get("source_basis") == "province_all" else "none"
     record(
         "terminal_value_mode_default",
-        _tv_mode in {"none", "annuity_consistent_guarded"} and _tv_mode == "none",
+        _tv_mode == expected_tv,
         _tv_mode,
-        "none",
-        "Central charges stock investments in full; the R6 arm is opt-in via CLI.",
+        expected_tv,
+        "Current paper fleet credits usable service on surviving plants at the terminal node.",
     )
+    if _tv_mode == "host_service":
+        lives = config.TERMINAL_VALUE_ASSET_LIVES
+        rate = config.DISCOUNT_RATE
+        charge = 1 - remaining_share(config.PERIOD_WEIGHTS[2060], lives["ccs"], 40, rate)
+        record("terminal_service_lives_and_weights",
+               lives == {"ccs": 25, "renewal": 40} and abs(charge - .1629) < .0001
+               and remaining_share(12.5, 25, 0, rate) == 0,
+               charge, "2060 CCS retains 2.5 years of service cost and requires a surviving host")
     record(
-        "terminal_value_factor_table",
+        "legacy_guarded_terminal_value_factor_table",
         (lambda f: abs(f(2045, 25) - 0.768966) < 1e-4 and abs(f(2040, 25) - 0.909698) < 1e-4
          and f(2050, 25) == 1.0 and f(2030, 25) == 1.0 and abs(f(2045, 40) - 0.631627) < 1e-4)(
             lambda y, L: (
@@ -842,12 +1336,13 @@ def main() -> int:
         _min_renew = float(getattr(config, "SAME_SITE_RENEWAL_MIN_CAPACITY_TD", 3200.0))
         _max_renew = int(getattr(config, "SAME_SITE_RENEWAL_MAX_COUNT", 1) or 0)
         _cap_td = pd.to_numeric(plants.set_index("plant_id")["capacity"], errors="coerce")
+        stopped = {i: int(e["confirmed_unavailable_by"][:4]) for i, e in data.get("line_availability", {}).items()}
         for t_index, year in enumerate(sorted(shares_by_year)):
             nat_kt = (float(data["demand"][config.DEMAND_SCENARIO][int(year)]) * 1000.0
                       * float(data["national_clinker_ratio_path"][int(year)]))
             dem = _np.array([shares_by_year[year].get(n, 0.0) * nat_kt for n in node_ids])
             supply = _np.array([
-                float(pcap.get(p_, 0.0)) * _availability(
+                0.0 if t_index and year >= stopped.get(p_, float("inf")) else float(pcap.get(p_, 0.0)) * _availability(
                     p_, int(year), t_index, _comm, _cap_td, _lifetime, _base,
                     _min_renew, _max_renew, u0)
                 for p_ in plist
@@ -959,12 +1454,23 @@ def main() -> int:
         ("data", config.DEMAND_MARKET_ARC_FILE),
         ("data", config.CHINA_LAND_GEOJSON),
         ("provenance", coordinate_ledger_path),
-        ("provenance", PROJECT_ROOT / "data/model_input/plants/fusion_2025/coordinate_recheck_report_20260828.md"),
+        ("provenance", plant_dir / "fusion_2025/coordinate_recheck_report_20260828.md"),
         ("provenance", PROJECT_ROOT / "scripts/shared/apply_verified_plant_coordinates_20260828.py"),
         ("model_code", PROJECT_ROOT / "v5/model/src_v5/config_v5.py"),
         ("model_code", PROJECT_ROOT / "v5/model/src_v5/data_loader_v5.py"),
         ("model_code", PROJECT_ROOT / "v5/model/src_v5/main.py"),
+        ("model_code", PROJECT_ROOT / "v5/model/src_v5/rcr_settings.py"),
+        ("workflow", PROJECT_ROOT / "v5/scenarios/run_rcr_revision.py"),
+        ("workflow", PROJECT_ROOT / "v5/scenarios/build_rcr_af_redistribution.py"),
+        ("workflow", PROJECT_ROOT / "v5/scenarios/build_rcr_roster_variant.py"),
+        ("workflow", PROJECT_ROOT / "v5/scenarios/rcr_emissions_ledger.py"),
+        ("workflow", PROJECT_ROOT / "v5/scenarios/rcr_standby_pilot.py"),
+        ("workflow", PROJECT_ROOT / "v5/scenarios/screen_arc_economics.py"),
         ("model_code", PROJECT_ROOT / "v5/model/src_v5/model/final_builder.py"),
+        ("model_code", PROJECT_ROOT / "v5/model/src_v5/model/clinker_delivery.py"),
+        ("model_code", PROJECT_ROOT / "v5/model/src_v5/model/af_candidate.py"),
+        ("model_code", PROJECT_ROOT / "v5/model/src_v5/model/copt_backend.py"),
+        ("model_code", PROJECT_ROOT / "v5/model/src_v5/model/high_utilization.py"),
         ("model_code", PROJECT_ROOT / "v5/model/preprocessing/build_demand_nodes.py"),
         ("model_code", PROJECT_ROOT / "v5/model/preprocessing/build_market_nodes.py"),
         ("model_code", PROJECT_ROOT / "v5/model/src_v5/counterfactual.py"),
@@ -977,8 +1483,114 @@ def main() -> int:
         ("workflow", PROJECT_ROOT / "paper/archive/ae_2026_superseded/notes/balanced_solver_protocol_20260822.md"),
         ("workflow", Path(__file__).resolve()),
     ]
-    input_paths.extend([("model", PROJECT_ROOT / "v5/model/src_v5/model/carbon_streams.py"),
+    input_paths.extend([("model", PROJECT_ROOT / "v5/model/src_v5/model/terminal_service.py"),
+                        ("model", PROJECT_ROOT / "v5/model/src_v5/model/carbon_streams.py"),
+                        ("model", PROJECT_ROOT / "v5/model/src_v5/model/mixed_capture.py"),
+                        ("workflow", PROJECT_ROOT / "v5/scenarios/rcr_emissions_ledger.py"),
+                        ("workflow", PROJECT_ROOT / "v5/scenarios/comparison_contract.py"),
                         ("model", PROJECT_ROOT / "v5/model/src_v5/provenance.py")])
+    if shared_reference:
+        input_paths.append(("calibration_reference", calibration_file))
+    if config.FLEET_REVISION_DIR and (config.FLEET_REVISION_DIR / "line_availability.csv").is_file():
+        for script in ("run_rcr_revision.py", "compile_rcr_evidence_fleet.py", "check_arc_feasibility.py", "build_rcr_roster_variant.py"):
+            input_paths.append(("workflow", PROJECT_ROOT / "v5/scenarios" / script))
+    if config.FLEET_REVISION_DIR is not None:
+        input_paths.extend([
+            ("provenance", changes_path),
+            ("data", config.FLEET_REVISION_DIR / "fleet_reference_bau.json"),
+        ])
+        lineage_path = config.FLEET_REVISION_DIR / "fleet_lineage.csv"
+        if lineage_path.is_file():
+            input_paths.append(("provenance", lineage_path))
+        if (config.FLEET_REVISION_DIR / "annual_and_year_end_cohorts.csv").is_file():
+            input_paths.append(("model", PROJECT_ROOT / "v5/model/src_v5/model/af_release.py"))
+            input_paths.append(("model", PROJECT_ROOT / "v5/model/src_v5/model/af_projection.py"))
+            if data.get("af_source_pool"):
+                input_paths.append(("model", PROJECT_ROOT / "v5/model/src_v5/model/af_source_pool.py"))
+                input_paths.append(("workflow", PROJECT_ROOT / "v5/model/preprocessing/build_af_grid5.py"))
+                for name in ("af_release_groups_grid5km_150_50.json", "af_access_eoy_grid5km_150_50.csv",
+                             "af_release_groups_grid5km_75_30.json", "af_access_eoy_grid5km_75_30.csv"):
+                    input_paths.append(("data", config.FLEET_REVISION_DIR / name))
+            for name in ("af_access_eoy_150_50.csv", "af_access_eoy_75_30.csv", "af_access_eoy_balance.csv",
+                         "af_release_groups_150_50.json", "af_release_groups_75_30.json"):
+                input_paths.append(("data", config.FLEET_REVISION_DIR / name))
+            for name in ("build_eoy_af_access.py", "af_handoff.py", "build_plant_af_catchment.py", "build_af_release_groups.py"):
+                input_paths.append(("workflow", PROJECT_ROOT / "v5/model/preprocessing" / name))
+            input_paths.append(("provenance", biomass_raster(config.FLEET_REVISION_DIR, config.DATA_RAW)))
+            input_paths.append(("provenance", config.DATA_RAW / "population/chn_pd_2020_1km_UNadj.tif"))
+            if data.get("af_biomass_input_raster") == W5_BIOMASS_RASTER:
+                input_paths.extend((
+                    ("provenance", config.FLEET_REVISION_DIR / BIOMASS_MARKER),
+                    ("provenance", config.DATA_RAW / "supplementary/Added/provin_stat_map.xlsx"),
+                    ("workflow", PROJECT_ROOT / "v5/model/src_v5/fleet_inputs.py"),
+                ))
+        for name in ("rcr_variant.json", "af_access_75_30.csv", "line_availability.csv", "baseyear_output_bounds.csv",
+                     "annual_and_year_end_cohorts.csv", "working_site_proxies.csv", "model_roster.csv", "evidence_source_sha256.txt"):
+            artifact = config.FLEET_REVISION_DIR / name
+            if artifact.is_file():
+                input_paths.append(("data", artifact))
+        if data.get("af_delivery_settings"):
+            input_paths.append(("data", config.FLEET_REVISION_DIR / "af_delivery_settings.json"))
+            if data["af_delivery_settings"].get("source_basis") == "province_all":
+                input_paths.extend([
+                    ("data", config.FLEET_REVISION_DIR / "af_provincial_coverage.json"),
+                    ("parameter_registry", PROJECT_ROOT / "v5/parameters/parameter_af_ccs_20261203.md"),
+                    ("parameter_registry", PROJECT_ROOT / "v5/parameters/parameter_af_bioccs_20261203.md"),
+                    ("parameter_registry", PROJECT_ROOT / "v5/parameters/parameter_terminal_service_20261203.md"),
+                    ("parameter_registry", PROJECT_ROOT / "v5/parameters/parameter_s4_matched_20261203.md"),
+                ])
+            if data["af_delivery_settings"].get("future_geometry"):
+                if data["af_delivery_settings"].get("allocation_policy") == CELL_MATCH:
+                    input_paths.extend([
+                        ("data", config.FLEET_REVISION_DIR / "af_cells.npz"),
+                        ("model", PROJECT_ROOT / "v5/model/src_v5/model/af_matching.py"),
+                        ("workflow", PROJECT_ROOT / "v5/model/preprocessing/build_cell_match.py"),
+                        ("parameter_registry", PROJECT_ROOT / "v5/parameters/parameter_af_match_20261204.md"),
+                    ])
+                graph = data["af_delivery_settings"]["future_geometry"]
+                bio_radius = graph.split("_")[1]
+                for pattern in ("af_release_groups_{}.json", "af_access_eoy_{}.csv", "af_freight_{}.json"):
+                    input_paths.append(("data", config.FLEET_REVISION_DIR / pattern.format(graph)))
+                input_paths.append(("workflow", PROJECT_ROOT / f"v5/model/preprocessing/build_local{bio_radius}.py"))
+                input_paths.append(("parameter_registry", PROJECT_ROOT / f"v5/parameters/parameter_af{bio_radius}_20261204.md"))
+            for suffix in ("grid5km_150_50", "grid5km_75_30"):
+                input_paths.append(("data", config.FLEET_REVISION_DIR / f"af_freight_{suffix}.json"))
+            input_paths.append(("workflow", PROJECT_ROOT / "v5/model/preprocessing/build_af_freight.py"))
+            input_paths.append(("model", PROJECT_ROOT / "v5/model/src_v5/model/af_freight.py"))
+        auxiliary_market = config.FLEET_REVISION_DIR / "alt_market_75"
+        for filename in ("demand_market_nodes.csv", "demand_market_arcs.csv"):
+            path = auxiliary_market / filename
+            if path.is_file():
+                input_paths.append(("data", path))
+    if validate_paper_market:
+        input_paths.extend(("parameter_registry", PROJECT_ROOT / "v5/parameters" / name)
+                           for name in ("parameter_sources.xlsx", "parameter_deduction.md"))
+        input_paths.extend(("paper_market", path) for path in sorted(PAPER_MARKET_DIR.rglob("*"))
+                           if path.is_file() and not path.name.startswith("."))
+        input_paths.extend(("model_code", PROJECT_ROOT / "v5/model" / name) for name in (
+            "src_v5/provincial_market_inputs.py", "src_v5/model/provincial_cement_market.py",
+            "preprocessing/build_provincial_cement_demand.py", "preprocessing/build_provincial_cement_routes.py"))
+    if config.REVIEWED_CELL_FLEET:
+        input_paths.extend(("model_code", path) for path in sorted((PROJECT_ROOT / "v5/model/src_v5").rglob("*.py")))
+        input_paths.append(("parameter_registry", PROJECT_ROOT / "v5/parameters/parameter_revision_20261212.md"))
+        input_paths.append(("parameter_registry", PROJECT_ROOT / "v5/parameters/parameter_neutral_20261214.md"))
+        rules = pd.read_excel(PROJECT_ROOT / "v5/parameters/parameter_sources.xlsx",
+                              sheet_name="S4 robustness", index_col=0)
+        from src_v5.rcr_settings import MATCH_MODES
+        mode = rules.loc["S4-N 实际熟料均配", "Value"]
+        record("neutral_fuel_rule", mode == "per_clinker" and mode in MATCH_MODES,
+               mode, "per_clinker")
+        input_paths.extend(("workflow", PROJECT_ROOT / "v5/scenarios" / name) for name in (
+            "run_mac_rcr_case.py", "run_local_gurobi_s1.py", "comparison_contract.py", "verify_pair_configs.py",
+            "export_rcr_s1_highs_cold.py", "rcr_mechanisms.py", "rcr_emissions_ledger.py", "rcr_storage_check.py",
+            "rcr_closed_pilot.py"))
+        input_paths.extend(("data", config.FLEET_REVISION_DIR / name) for name in (
+            "af_access_eoy_grid5km_75_30.csv", "af_release_groups_grid5km_75_30.json"))
+    # Consolidate by file identity before hashing. Keep the first declared role.
+    unique = {}
+    for kind, path in input_paths:
+        unique.setdefault(path, kind)
+    input_paths = [(kind, path) for path, kind in unique.items()]
     missing_manifest_paths = [str(path) for _, path in input_paths if not path.is_file()]
     if missing_manifest_paths:
         raise FileNotFoundError(
@@ -988,7 +1600,7 @@ def main() -> int:
     manifest = pd.DataFrame([
         {
             "kind": kind,
-            "path": str(path.relative_to(PROJECT_ROOT)),
+            "path": str(path.relative_to(PROJECT_ROOT) if path.is_relative_to(PROJECT_ROOT) else path),
             "size_bytes": path.stat().st_size,
             "sha256": _sha256(path),
         }
@@ -999,6 +1611,7 @@ def main() -> int:
     checks_df.to_csv(OUTPUT_DIR / "final_input_checks.csv", index=False)
     manifest.to_csv(OUTPUT_DIR / "final_input_manifest.csv", index=False)
     summary = {
+        "manifest_sha256": _sha256(OUTPUT_DIR / "final_input_manifest.csv"),
         "status_counts": checks_df["status"].value_counts().to_dict(),
         "plant_count": len(plants),
         "storage_node_count": len(storage),

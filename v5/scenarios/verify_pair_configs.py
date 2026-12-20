@@ -215,12 +215,12 @@ def main(argv=None) -> int:
     keys = set(a_cfg) | set(b_cfg)
     # File labels and absolute paths are provenance, not model coefficients.
     keys -= {"demand_market_node_file", "demand_market_arc_file", "market_input_provenance"}
-    for key in ("nodes_sha256", "arcs_sha256"):
+    for key in ("nodes_sha256", "arcs_sha256", "market_sha256"):
         av = (a_cfg.get("market_input_provenance") or {}).get(key)
         bv = (b_cfg.get("market_input_provenance") or {}).get(key)
-        if av and bv and av != bv:
+        if av != bv and (key == "market_sha256" or av and bv):
             failures.append((key, av, bv, "differs"))
-    if not any(float(c.get("af_biogenic_co2_per_tce", 0) or 0) for c in (a_cfg, b_cfg)):
+    if not any(c.get("fuel_specific_carbon") or float(c.get("af_biogenic_co2_per_tce", 0) or 0) for c in (a_cfg, b_cfg)):
         keys -= {"carbon_flow_accounting_version", "capture_stream_assumption"}
     for key in ("model_input_sha256", "model_code_sha256"):
         if not a_cfg.get(key) or not b_cfg.get(key):

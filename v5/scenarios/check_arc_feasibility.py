@@ -74,6 +74,7 @@ def period_supplies(plants, liao):
     max_renewals = int(getattr(cfg, "SAME_SITE_RENEWAL_MAX_COUNT", 1) or 0)
     effective_commission = np.maximum(commission, base_year - lifetime)
     expiry = effective_commission + lifetime
+    stopped = {i: int(e["confirmed_unavailable_by"][:4]) for i, e in dl.load_line_availability(plants).items()}
     supply = {}
     for k, pid in enumerate(plant_ids):
         eligible = [y for y in cfg.T_LIST if y > expiry[k]]
@@ -81,6 +82,8 @@ def period_supplies(plants, liao):
         for t, year in enumerate(cfg.T_LIST):
             if t == 0:
                 avail, base = 1.0, cap_full[k] * float(u0[pid])
+            elif year >= stopped.get(pid, float("inf")):
+                avail, base = 0.0, cap_full[k]
             elif expiry[k] >= year:
                 avail, base = 1.0, cap_full[k]
             elif (max_renewals >= 1 and capacity_td[k] >= min_renew_td
